@@ -364,6 +364,9 @@ for line in sys.stdin:
         config={"features":dict(features),"agents":{"enabled":False},"web_search":"disabled",
                 "model_catalog_json":path,"mcp_servers":{name:{"command":"foreign"}}}
         result={"config":config,"layers":[{"name":{"type":"sessionFlags"},"config":{"tools":tools}}]}
+        if case == "managed":
+            result["layers"].append({"name":{"type":"legacyManagedConfigTomlFromFile"},
+                                      "config":{"tools":{"update_plan":{"enabled":True}}}})
         if case in ("plugins","multi_agent","view_image","code_mode"): config["features"][case]=True
         if case == "agents": del config["agents"]
         if case == "catalog": del config["model_catalog_json"]
@@ -434,6 +437,7 @@ for line in sys.stdin:
         "agents",
         "catalog",
         "layer",
+        "managed",
         "ignored",
         "effective",
         "absent",
@@ -447,7 +451,7 @@ for line in sys.stdin:
             "plugins" | "multi_agent" | "view_image" | "code_mode" | "agents" => {
                 "features not disabled"
             }
-            "layer" | "catalog" => "direct tool configuration",
+            "layer" | "managed" | "catalog" => "direct tool configuration",
             "ignored" => "direct model catalog",
             "effective" => "unexpected thread feature",
             "absent" => "incomplete thread features",

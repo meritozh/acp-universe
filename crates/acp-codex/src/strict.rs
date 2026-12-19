@@ -130,16 +130,26 @@ pub(super) fn check_config(reply: &Value, path: &Path) -> Result<(), CoreError> 
         return Err(mismatch("features not disabled"));
     }
     // The merged tools object only serializes web_search in 0.178.0.
-    let flags = reply["layers"]
-        .as_array()
-        .and_then(|layers| layers.iter().find(|l| l["name"]["type"] == "sessionFlags"));
-    if config["model_catalog_json"] != json!(path)
-        || !flags.is_some_and(|f| {
-            TOOLS
-                .iter()
-                .all(|key| f["config"]["tools"][*key]["enabled"] == false)
-        })
-    {
+    let Some(layers) = reply["layers"].as_array() else {
+        return Err(mismatch("missing direct tool configuration"));
+    };
+    let mut session_flags = HashSet::new();
+    for layer in layers {
+        let Some(origin) = layer["name"]["type"].as_str() else {
+            return Err(mismatch("missing direct tool configuration"));
+        };
+        for key in TOOLS {
+            let value = &layer["config"]["tools"][*key]["enabled"];
+            if value.is_null() {
+                continue;
+            }
+            if origin != "sessionFlags" || value != false {
+                return Err(mismatch("missing direct tool configuration"));
+            }
+            session_flags.insert(*key);
+        }
+    }
+    if config["model_catalog_json"] != json!(path) || session_flags.len() != TOOLS.len() {
         return Err(mismatch("missing direct tool configuration"));
     }
     Ok(())
