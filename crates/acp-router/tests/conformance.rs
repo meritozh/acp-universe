@@ -1,0 +1,1020 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use acp_core::acp;
+use acp_core::schema::{
+    AgentCapabilities, CancelNotification, Implementation, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionRequest,
+    SessionId, SetSessionModeRequest, SetSessionModeResponse, StopReason, ToolCall, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+};
+use acp_core::schema_v2 as v2;
+use acp_core::{
+    AgentBackend, AutoApprovePolicy, AutoRejectPolicy, BackendAgent, DualProtocolAgent,
+    ForegroundState, HarnessConfig, McpInjectingAgent, MemoryTrafficSink, PermissionDecision,
+    RecordingAgent, ReplayAgent, SessionContext, TrafficDirection, interpret_permission_response,
+    load_jsonl_records, parse_mcp_servers, standard_permission_options,
+};
+use acp_router::{
+    ClaudeAgent, ClientEvent, ClientEventV2, ClientOptions, CodexAgent, UniverseClient,
+    UniverseClientV2, one_shot_prompt, one_shot_prompt_v2,
+};
+use async_trait::async_trait;
+use tokio::sync::Notify;
+
+struct MockBackend {
+    cancel_notify: Arc<Notify>,
+    was_cancelled: Arc<AtomicBool>,
+}
+
+impl MockBackend {
+    fn new() -> Self {
+        Self {
+            cancel_notify: Arc::new(Notify::new()),
+            was_cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for MockBackend {
+    fn info(&self) -> Implementation {
+        Implementation::new("mock-acp-agent", "0.1.0")
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::new().load_session(true)
+    }
+
+    async fn new_session(
+        &self,
+        _req: NewSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<NewSessionResponse> {
+        Ok(NewSessionResponse::new(SessionId::new("mock-sess-1")))
+    }
+
+    async fn load_session(
+        &self,
+        _req: LoadSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<LoadSessionResponse> {
+        Ok(LoadSessionResponse::new())
+    }
+
+    async fn set_session_mode(
+        &self,
+        _req: SetSessionModeRequest,
+    ) -> acp::Result<SetSessionModeResponse> {
+        Ok(SetSessionModeResponse::new())
+    }
+
+    async fn cancel(&self, _notif: CancelNotification) -> acp::Result<()> {
+        self.was_cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+        let prompt_text = acp_core::flatten_content_blocks(&req.prompt);
+        if prompt_text == "WAIT_CANCEL" {
+            self.cancel_notify.notified().await;
+            return Ok(PromptResponse::new(StopReason::Cancelled));
+        }
+
+        cx.send_thought_chunk(req.session_id.clone(), "thinking...")?;
+        cx.send_tool_call(
+            req.session_id.clone(),
+            ToolCall::new(ToolCallId::new("tc-1"), "Run echo")
+                .name("Bash".to_owned())
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        )?;
+
+        let options = standard_permission_options();
+        let perm_resp = cx
+            .request_permission(RequestPermissionRequest::new(
+                req.session_id.clone(),
+                ToolCallUpdate::new(
+                    ToolCallId::new("tc-1"),
+                    ToolCallUpdateFields::new()
+                        .title("Run echo")
+                        .name("Bash".to_owned())
+                        .kind(ToolKind::Execute),
+                ),
+                options.clone(),
+            ))
+            .await?;
+
+        let decision = interpret_permission_response(&perm_resp, &options);
+        let allowed = matches!(
+            decision,
+            PermissionDecision::AllowOnce | PermissionDecision::AllowAlways
+        );
+
+        cx.send_tool_call_update(
+            req.session_id.clone(),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-1"),
+                ToolCallUpdateFields::new().status(if allowed {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                }),
+            ),
+        )?;
+
+        cx.send_text_chunk(
+            req.session_id,
+            if allowed {
+                format!("approved:{prompt_text}")
+            } else {
+                format!("rejected:{prompt_text}")
+            },
+        )?;
+
+        Ok(PromptResponse::new(StopReason::EndTurn))
+    }
+}
+
+#[tokio::test]
+async fn in_process_conformance_approve_and_reject() {
+    // 1. AutoApprovePolicy path
+    let res = one_shot_prompt(
+        BackendAgent::new(MockBackend::new()),
+        PathBuf::from("/tmp"),
+        "ping",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("one_shot_prompt approve failed");
+
+    assert_eq!(res.text, "approved:ping");
+    assert_eq!(res.thoughts, "thinking...");
+    assert_eq!(res.tool_calls.len(), 1);
+    assert_eq!(res.stop_reason, StopReason::EndTurn);
+
+    // 2. AutoRejectPolicy path
+    let res = one_shot_prompt(
+        BackendAgent::new(MockBackend::new()),
+        PathBuf::from("/tmp"),
+        "ping",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoRejectPolicy)),
+    )
+    .await
+    .expect("one_shot_prompt reject failed");
+
+    assert_eq!(res.text, "rejected:ping");
+    assert_eq!(res.stop_reason, StopReason::EndTurn);
+}
+
+#[tokio::test]
+async fn in_process_conformance_cancel_and_session_ops() {
+    let (client, _events) = UniverseClient::connect(
+        BackendAgent::new(MockBackend::new()),
+        ClientOptions::new(),
+    )
+    .await
+    .expect("connect failed");
+
+    let sid = client.new_session("/tmp").await.expect("new_session");
+    client.load_session(sid.clone(), "/tmp").await.expect("load_session");
+    client.set_mode(sid.clone(), "plan").await.expect("set_mode");
+
+    let sid_clone = sid.clone();
+    let prompt_fut = client.prompt_text(sid.clone(), "WAIT_CANCEL");
+    let cancel_fut = async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        client.cancel(sid_clone).await.expect("cancel");
+    };
+
+    let (prompt_res, ()) = tokio::join!(prompt_fut, cancel_fut);
+    assert_eq!(prompt_res.expect("prompt").stop_reason, StopReason::Cancelled);
+    client.close().await.expect("close");
+}
+
+fn write_executable_script(name: &str, body: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "acp-universe-test-{}-{}",
+        std::process::id(),
+        name
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write script");
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod +x");
+    path
+}
+
+#[tokio::test]
+async fn codex_adapter_end_to_end_over_mock_app_server() {
+    let script = r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "userAgent": "mock-codex/0.1",
+            "codexHome": "/tmp",
+            "platformFamily": "unix",
+            "platformOs": "macos"
+        }})
+    elif method == "initialized":
+        pass
+    elif method == "thread/start":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "thread": {"id": "th_mock_1"},
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "cwd": params.get("cwd", "/tmp"),
+            "model": "gpt-5",
+            "modelProvider": "openai",
+            "sandbox": {"type": "workspaceWrite"}
+        }})
+    elif method == "turn/start":
+        tid = params["threadId"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "turn": {"id": "tu_mock_1", "status": "inProgress", "items": []}
+        }})
+        send({"jsonrpc": "2.0", "method": "item/reasoning/textDelta", "params": {
+            "threadId": tid, "turnId": "tu_mock_1", "itemId": "r1", "contentIndex": 0, "delta": "checking..."
+        }})
+        send({"jsonrpc": "2.0", "method": "item/started", "params": {
+            "threadId": tid, "turnId": "tu_mock_1", "startedAtMs": 1,
+            "item": {"type": "commandExecution", "id": "cmd_1", "command": "echo hi"}
+        }})
+        # Send interactive approval request back to acp-codex
+        send({"jsonrpc": "2.0", "id": 99, "method": "item/commandExecution/requestApproval", "params": {
+            "threadId": tid, "turnId": "tu_mock_1", "itemId": "cmd_1", "command": "echo hi", "startedAtMs": 1
+        }})
+        # Read approval response synchronously
+        resp_line = sys.stdin.readline()
+        resp = json.loads(resp_line)
+        decision = resp.get("result", {}).get("decision", "decline")
+        send({"jsonrpc": "2.0", "method": "item/completed", "params": {
+            "threadId": tid, "turnId": "tu_mock_1", "completedAtMs": 2,
+            "item": {"type": "commandExecution", "id": "cmd_1", "status": "completed", "aggregatedOutput": "hi\n"}
+        }})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {
+            "threadId": tid, "turnId": "tu_mock_1", "itemId": "m1", "delta": f"codex-ok:{decision}"
+        }})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {
+            "threadId": tid, "turn": {"id": "tu_mock_1", "status": "completed", "items": []}
+        }})
+"#;
+    let bin = write_executable_script("mock-codex", script);
+    let agent = CodexAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+
+    let res = one_shot_prompt(
+        agent,
+        PathBuf::from("/tmp"),
+        "run echo",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("codex mock end-to-end failed");
+
+    assert_eq!(res.session_id.0.as_ref(), "th_mock_1");
+    assert_eq!(res.thoughts, "checking...");
+    assert_eq!(res.tool_calls.len(), 1);
+    assert_eq!(res.tool_calls[0].tool_call_id.0.as_ref(), "cmd_1");
+    assert_eq!(res.text, "codex-ok:accept");
+    assert_eq!(res.stop_reason, StopReason::EndTurn);
+
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn claude_adapter_end_to_end_over_mock_stream_json() {
+    let script = r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "mock-claude-sid"})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        send({"type": "stream_event", "event": {
+            "type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": "pondering..."}
+        }})
+        send({"type": "stream_event", "event": {
+            "type": "content_block_start",
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pwd"}}
+        }})
+        # Ask host permission via Claude control_request
+        send({"type": "control_request", "request_id": "req_1", "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "input": {"command": "pwd"}
+        }})
+        ctrl_reply = json.loads(sys.stdin.readline())
+        behavior = ctrl_reply["response"]["response"]["behavior"]
+        send({"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "/tmp",
+            "is_error": behavior != "allow"
+        }]}})
+        send({"type": "stream_event", "event": {
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": f"claude-ok:{behavior}"}
+        }})
+        send({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn"})
+"#;
+    let bin = write_executable_script("mock-claude", script);
+    let agent = ClaudeAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+
+    let (client, mut events) = UniverseClient::connect(
+        agent,
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("connect claude mock failed");
+
+    let sid = client.new_session("/tmp").await.expect("new_session");
+    let resp = client
+        .prompt_text(sid, "check pwd")
+        .await
+        .expect("prompt claude mock failed");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+    let _ = client.close().await;
+
+    let mut text = String::new();
+    let mut thoughts = String::new();
+    let mut saw_permission = false;
+    while let Some(ev) = events.recv().await {
+        match ev {
+            ClientEvent::SessionUpdate { update, .. } => match *update {
+                acp_core::schema::SessionUpdate::AgentMessageChunk(c) => {
+                    if let acp_core::schema::ContentBlock::Text(t) = c.content {
+                        text.push_str(&t.text);
+                    }
+                }
+                acp_core::schema::SessionUpdate::AgentThoughtChunk(c) => {
+                    if let acp_core::schema::ContentBlock::Text(t) = c.content {
+                        thoughts.push_str(&t.text);
+                    }
+                }
+                _ => {}
+            },
+            ClientEvent::PermissionHandled { decision, .. } => {
+                saw_permission = decision == PermissionDecision::AllowOnce;
+            }
+        }
+    }
+
+    assert_eq!(thoughts, "pondering...");
+    assert_eq!(text, "claude-ok:allow");
+    assert!(saw_permission);
+
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn jsonl_recording_and_offline_replay_roundtrip() {
+    let trace_path = std::env::temp_dir().join(format!(
+        "acp-universe-conformance-trace-{}.jsonl",
+        std::process::id()
+    ));
+
+    // 1. Live run wrapped with RecordingAgent -> JSONL file
+    let recorded_agent = RecordingAgent::to_file(BackendAgent::new(MockBackend::new()), &trace_path)
+        .expect("create RecordingAgent");
+    let live = one_shot_prompt(
+        recorded_agent,
+        PathBuf::from("/tmp"),
+        "hello-replay",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("live recorded run failed");
+    assert_eq!(live.text, "approved:hello-replay");
+    assert_eq!(live.thoughts, "thinking...");
+
+    // Verify JSONL file has both c2a and a2c frames
+    let records = load_jsonl_records(&trace_path).expect("load recorded trace");
+    assert!(
+        records
+            .iter()
+            .any(|r| r.dir == TrafficDirection::ClientToAgent)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.dir == TrafficDirection::AgentToClient)
+    );
+
+    // 2. Offline deterministic replay with ZERO backend!
+    let replay_agent = ReplayAgent::from_jsonl_file(&trace_path).expect("load ReplayAgent");
+    let replayed = one_shot_prompt(
+        replay_agent,
+        PathBuf::from("/tmp"),
+        "hello-replay",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("offline replay failed");
+
+    assert_eq!(replayed.text, live.text);
+    assert_eq!(replayed.thoughts, live.thoughts);
+    assert_eq!(replayed.tool_calls.len(), live.tool_calls.len());
+    assert_eq!(replayed.stop_reason, StopReason::EndTurn);
+
+    let _ = std::fs::remove_file(trace_path);
+}
+
+#[tokio::test]
+async fn mcp_injection_middleware_reaches_codex_and_claude() {
+    let mcp_servers = parse_mcp_servers(
+        r#"{
+            "mcpServers": {
+                "injected-fs": {
+                    "command": "/usr/bin/env",
+                    "args": ["mcp-fs", "/tmp"]
+                }
+            }
+        }"#,
+    )
+    .expect("parse mcp servers");
+
+    // 1. Codex mock asserts `params.config.mcp_servers["injected-fs"]` arrived on `thread/start`
+    let codex_script = r#"#!/usr/bin/env python3
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+injected_cmd = "missing"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, i, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":i,"result":{"userAgent":"mock","codexHome":"/tmp","platformFamily":"unix","platformOs":"macos"}})
+    elif m == "thread/start":
+        injected_cmd = p.get("config", {}).get("mcp_servers", {}).get("injected-fs", {}).get("command", "missing")
+        send({"jsonrpc":"2.0","id":i,"result":{"thread":{"id":"th_mcp"},"approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/tmp","model":"gpt-5","modelProvider":"openai","sandbox":{"type":"workspaceWrite"}}})
+    elif m == "turn/start":
+        send({"jsonrpc":"2.0","id":i,"result":{"turn":{"id":"tu_1","status":"inProgress","items":[]}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th_mcp","turnId":"tu_1","itemId":"m1","delta":f"codex-mcp:{injected_cmd}"}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th_mcp","turn":{"id":"tu_1","status":"completed","items":[]}}})
+"#;
+    let codex_bin = write_executable_script("mock-codex-mcp", codex_script);
+    let codex_agent = McpInjectingAgent::new(
+        CodexAgent::from_harness_config(HarnessConfig::new().with_binary(&codex_bin)),
+        mcp_servers.clone(),
+    );
+    let codex_res = one_shot_prompt(codex_agent, "/tmp", "hi", ClientOptions::new())
+        .await
+        .expect("codex mcp run failed");
+    assert_eq!(codex_res.text, "codex-mcp:/usr/bin/env");
+    let _ = std::fs::remove_dir_all(codex_bin.parent().unwrap());
+
+    // 2. Claude mock asserts `--mcp-config` arg contains `injected-fs`
+    let claude_script = r#"#!/usr/bin/env python3
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+mcp_cmd = "missing"
+if "--mcp-config" in sys.argv:
+    idx = sys.argv.index("--mcp-config") + 1
+    cfg = json.loads(sys.argv[idx])
+    mcp_cmd = cfg.get("mcpServers", {}).get("injected-fs", {}).get("command", "missing")
+send({"type":"system","subtype":"init","session_id":"claude-mcp-sid"})
+for line in sys.stdin:
+    if not line.strip(): continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        send({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":f"claude-mcp:{mcp_cmd}"}}})
+        send({"type":"result","subtype":"success","is_error":False,"stop_reason":"end_turn"})
+"#;
+    let claude_bin = write_executable_script("mock-claude-mcp", claude_script);
+    let claude_agent = McpInjectingAgent::new(
+        ClaudeAgent::from_harness_config(HarnessConfig::new().with_binary(&claude_bin)),
+        mcp_servers,
+    );
+    let claude_res = one_shot_prompt(claude_agent, "/tmp", "hi", ClientOptions::new())
+        .await
+        .expect("claude mcp run failed");
+    assert_eq!(claude_res.text, "claude-mcp:/usr/bin/env");
+    let _ = std::fs::remove_dir_all(claude_bin.parent().unwrap());
+}
+
+struct BackgroundWorkMockBackend;
+
+#[async_trait]
+impl AgentBackend for BackgroundWorkMockBackend {
+    fn info(&self) -> Implementation {
+        Implementation::new("bg-mock-v2", "0.1.0")
+    }
+
+    async fn new_session(
+        &self,
+        _req: NewSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<NewSessionResponse> {
+        Ok(NewSessionResponse::new(SessionId::new("bg-sess-1")))
+    }
+
+    async fn load_session(
+        &self,
+        _req: LoadSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<LoadSessionResponse> {
+        Ok(LoadSessionResponse::new())
+    }
+
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+        let sid = req.session_id.clone();
+        let bg_item = v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
+            v2::ToolCallId::new("bg-worker-1"),
+        ));
+        cx.register_background_work(sid.clone(), bg_item.clone())?;
+        cx.send_thought_chunk(sid.clone(), "spawning background worker")?;
+        cx.send_text_chunk(sid.clone(), "foreground done; background active")?;
+
+        // Background task finishes asynchronously AFTER the foreground prompt returns Idle!
+        let bg_cx = cx.clone();
+        let bg_sid = sid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = bg_cx.complete_background_work(bg_sid, &bg_item);
+        });
+
+        Ok(PromptResponse::new(StopReason::EndTurn))
+    }
+}
+
+#[tokio::test]
+async fn acp_v2_dual_protocol_and_background_work_tracking() {
+    let mem_sink = Arc::new(MemoryTrafficSink::new());
+    let dual = RecordingAgent::new(
+        DualProtocolAgent::new(BackgroundWorkMockBackend),
+        Arc::clone(&mem_sink) as Arc<dyn acp_core::TrafficSink>,
+    );
+
+    // 1. Connect via ACP v2 client
+    let (client, mut events) = UniverseClientV2::connect(dual, ClientOptions::new())
+        .await
+        .expect("v2 connect failed");
+    assert_eq!(
+        client.initialize_response().protocol_version,
+        acp_core::acp::schema::ProtocolVersion::V2
+    );
+
+    let sid = client
+        .new_session("/tmp", Vec::new())
+        .await
+        .expect("v2 new_session");
+
+    // Verify `session/list` returns our active session
+    let listed = client.list_sessions(None).await.expect("v2 list_sessions");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, sid);
+
+    // Submit prompt (non-blocking v2 acceptance)
+    let accepted = client
+        .send_prompt_text(sid.clone(), "launch bg task")
+        .await
+        .expect("v2 prompt accept");
+    assert!(!accepted.message_id.0.is_empty());
+
+    // Observe foreground Running -> Idle (with 1 active background task still running!)
+    // then observe background task completing (background count drops to 0).
+    let mut saw_running = false;
+    let mut saw_idle_with_bg = false;
+    let mut saw_bg_completed = false;
+    let mut collected_text = String::new();
+
+    let timeout = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                ClientEventV2::StateChanged {
+                    session_id,
+                    snapshot,
+                } if session_id == sid => {
+                    if snapshot.foreground == ForegroundState::Running {
+                        saw_running = true;
+                    } else if saw_running
+                        && snapshot.is_idle()
+                        && snapshot.active_background_count() == 1
+                    {
+                        saw_idle_with_bg = true;
+                    } else if saw_idle_with_bg
+                        && snapshot.is_idle()
+                        && snapshot.active_background_count() == 0
+                    {
+                        saw_bg_completed = true;
+                        break;
+                    }
+                }
+                ClientEventV2::SessionUpdate {
+                    session_id,
+                    update,
+                } if session_id == sid => {
+                    if let v2::SessionUpdate::AgentMessageChunk(chunk) = *update
+                        && let v2::ContentBlock::Text(t) = chunk.content
+                    {
+                        collected_text.push_str(&t.text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(timeout.is_ok(), "timed out waiting for v2 background completion");
+    assert!(saw_running);
+    assert!(saw_idle_with_bg, "foreground should go Idle while background task is still active");
+    assert!(saw_bg_completed, "background task completion should update snapshot to 0");
+    assert_eq!(collected_text, "foreground done; background active");
+
+    client
+        .close_session(sid)
+        .await
+        .expect("v2 close_session");
+    client.close().await.expect("v2 close");
+
+    // Recorder captured ACP v2 frames transparently too!
+    assert!(!mem_sink.snapshot().is_empty());
+
+    // 2. Also verify `one_shot_prompt_v2` convenience helper works cleanly
+    let one_shot = one_shot_prompt_v2(
+        DualProtocolAgent::new(MockBackend::new()),
+        "/tmp",
+        "v2-ping",
+        ClientOptions::new().with_permission_policy(Arc::new(AutoApprovePolicy)),
+    )
+    .await
+    .expect("one_shot_prompt_v2 failed");
+    assert_eq!(one_shot.text, "approved:v2-ping");
+    assert_eq!(one_shot.thoughts, "thinking...");
+    assert_eq!(one_shot.stop_reason, Some(v2::StopReason::EndTurn));
+}
+
+#[tokio::test]
+async fn claude_dynamic_workflows_and_ultracode_e2e() {
+    let script = r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+ultracode = False
+effort = "high"
+stopped_tasks = []
+
+send({"type": "system", "subtype": "init", "session_id": "claude-wf-sid"})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request":
+        req = msg.get("request", {})
+        sub = req.get("subtype")
+        if sub == "set_ultracode":
+            ultracode = bool(req.get("enabled", False))
+        elif sub == "set_effort":
+            effort = req.get("effort", effort)
+        elif sub == "stop_task":
+            tid = req.get("task_id")
+            stopped_tasks.append(tid)
+            if len(stopped_tasks) == 2:
+                # Emit terminal workflow progress + final text once both tasks stopped
+                send({
+                    "type": "workflow_progress",
+                    "workflow_id": "wf_1",
+                    "phase": "complete",
+                    "status": "completed",
+                    "tasks": [
+                        {"id": "sub_1", "title": "Audit auth", "status": "stopped"},
+                        {"id": "sub_2", "title": "Audit db", "status": "stopped"}
+                    ]
+                })
+                send({"type": "stream_event", "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": f"wf-done:ultra={ultracode}:effort={effort}:stopped={','.join(stopped_tasks)}"}
+                }})
+                send({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn"})
+    elif t == "user":
+        send({
+            "type": "workflow_progress",
+            "workflow_id": "wf_1",
+            "phase": "fan-out",
+            "status": "running",
+            "tasks": [
+                {"id": "sub_1", "title": "Audit auth", "status": "running"},
+                {"id": "sub_2", "title": "Audit db", "status": "running"}
+            ]
+        })
+"#;
+    let bin = write_executable_script("mock-claude-wf", script);
+    let agent = ClaudeAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+
+    let (client, mut events) = UniverseClientV2::connect(agent, ClientOptions::new())
+        .await
+        .expect("v2 connect claude wf failed");
+
+    // Verify initialize._meta advertises Claude-only ultracode & dynamic workflows
+    let meta = client
+        .initialize_response()
+        .capabilities
+        .meta
+        .as_ref()
+        .expect("expected capabilities._meta");
+    assert_eq!(meta["anthropic"]["ultracode"], true);
+    assert_eq!(meta["anthropic"]["dynamicWorkflows"], true);
+
+    let sid = client
+        .new_session("/tmp", Vec::new())
+        .await
+        .expect("new_session");
+
+    // Toggle Ultracode independently of effort level
+    client
+        .set_thought_level(sid.clone(), "medium")
+        .await
+        .expect("set_thought_level");
+    client
+        .set_claude_ultracode(sid.clone(), true)
+        .await
+        .expect("set_claude_ultracode");
+
+    client
+        .send_prompt_text(sid.clone(), "audit entire repo")
+        .await
+        .expect("send_prompt");
+
+    let mut saw_workflow_meta = false;
+    let mut saw_plan = false;
+    let mut saw_subagents = std::collections::HashSet::new();
+    let mut sent_stops = false;
+    let mut final_text = String::new();
+    let mut finished = false;
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                ClientEventV2::SessionUpdate {
+                    session_id,
+                    update,
+                } if session_id == sid => match *update {
+                    v2::SessionUpdate::ToolCallUpdate(upd) => {
+                        if upd
+                            .meta
+                            .as_opt_ref()
+                            .flatten()
+                            .is_some_and(|m| m.contains_key("anthropic/workflow"))
+                        {
+                            saw_workflow_meta = true;
+                        }
+                    }
+                    v2::SessionUpdate::PlanUpdate(_) => {
+                        saw_plan = true;
+                    }
+                    v2::SessionUpdate::SubagentUpdate(sub) => {
+                        saw_subagents.insert(sub.session_id.0.to_string());
+                        if saw_subagents.len() == 2 && !sent_stops {
+                            sent_stops = true;
+                            // 1. Standard ACP child session cancel
+                            client
+                                .cancel_session(v2::SessionId::new("sub_1"))
+                                .await
+                                .expect("cancel child sub_1");
+                            // 2. Spec-compliant `_anthropic/workflow/stop_task` ext RPC
+                            client
+                                .stop_claude_workflow_task(&sid, "sub_2")
+                                .await
+                                .expect("stop_task sub_2");
+                        }
+                    }
+                    v2::SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let v2::ContentBlock::Text(t) = chunk.content {
+                            final_text.push_str(&t.text);
+                        }
+                    }
+                    _ => {}
+                },
+                ClientEventV2::StateChanged {
+                    session_id,
+                    snapshot,
+                } if session_id == sid && sent_stops && snapshot.is_idle() && !final_text.is_empty() => {
+                    assert_eq!(snapshot.active_background_count(), 0);
+                    finished = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(res.is_ok(), "timed out waiting for claude dynamic workflow");
+    assert!(saw_workflow_meta);
+    assert!(saw_plan);
+    assert!(finished);
+    assert_eq!(
+        final_text,
+        "wf-done:ultra=True:effort=medium:stopped=sub_1,sub_2"
+    );
+
+    let _ = client.close_session(sid).await;
+    let _ = client.close().await;
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn codex_persistent_mode_resting_wakeup_and_goals_e2e() {
+    let script = r#"#!/usr/bin/env python3
+import sys, json, threading, time
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+goal_obj = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m, i, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":i,"result":{"userAgent":"mock-codex-astra","codexHome":"/tmp","platformFamily":"unix","platformOs":"macos"}})
+    elif m == "thread/start":
+        send({"jsonrpc":"2.0","id":i,"result":{"thread":{"id":"th_astra_1"},"approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/tmp","model":"gpt-6.3-astra","modelProvider":"openai","sandbox":{"type":"workspaceWrite"}}})
+    elif m == "thread/goal/set":
+        goal_obj = {
+            "threadId": p["threadId"],
+            "objective": p.get("objective", ""),
+            "status": p.get("status", "active"),
+            "tokenBudget": p.get("tokenBudget"),
+            "tokensUsed": 1000,
+            "timeUsedSeconds": 5,
+            "createdAt": 1,
+            "updatedAt": 1
+        }
+        send({"jsonrpc":"2.0","id":i,"result":{"goal": goal_obj}})
+    elif m == "thread/goal/get":
+        send({"jsonrpc":"2.0","id":i,"result":{"goal": goal_obj}})
+    elif m == "turn/start":
+        tid = p["threadId"]
+        effort = p.get("effort", "")
+        send({"jsonrpc":"2.0","id":i,"result":{"turn":{"id":"tu_1","status":"inProgress","items":[]}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":tid,"turnId":"tu_1","itemId":"m1","delta":f"pass1:effort={effort}"}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":tid,"turn":{"id":"tu_1","status":"completed","items":[]}}})
+
+        # Simulate GPT-6.3 Astra Resting -> Autonomous Wakeup -> Goal Complete!
+        def wakeup(thread_id):
+            time.sleep(0.08)
+            send({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":thread_id,"turn":{"id":"tu_2","status":"inProgress","items":[]}}})
+            send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"tu_2","itemId":"m2","delta":"|wakeup-verified"}})
+            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":"tu_2","status":"completed","items":[]}}})
+            done_goal = dict(goal_obj)
+            done_goal["status"] = "complete"
+            done_goal["tokensUsed"] = 4200
+            send({"jsonrpc":"2.0","method":"thread/goal/updated","params":{"threadId":thread_id,"turnId":"tu_2","goal":done_goal}})
+        threading.Thread(target=wakeup, args=(tid,), daemon=True).start()
+"#;
+    let bin = write_executable_script("mock-codex-astra", script);
+    let agent = CodexAgent::from_harness_config(
+        HarnessConfig::new()
+            .with_binary(&bin)
+            .with_model("gpt-6.3-astra"),
+    );
+
+    let (client, mut events) = UniverseClientV2::connect(agent, ClientOptions::new())
+        .await
+        .expect("v2 connect codex astra failed");
+
+    // Verify capabilities._meta advertises Codex Persistent Mode
+    let meta = client
+        .initialize_response()
+        .capabilities
+        .meta
+        .as_ref()
+        .expect("expected capabilities._meta");
+    assert_eq!(meta["codex"]["persistentMode"], true);
+
+    let sid = client
+        .new_session("/tmp", Vec::new())
+        .await
+        .expect("new_session");
+
+    // Verify Codex rejects Claude-only `ultracode` config option!
+    assert!(
+        client.set_claude_ultracode(sid.clone(), true).await.is_err(),
+        "Codex must reject Claude-only `ultracode` option"
+    );
+
+    // Activate GPT-6.3 Astra Persistent Mode (`thought_level = "persistent"`) + Goal
+    client
+        .set_thought_level(sid.clone(), "persistent")
+        .await
+        .expect("set_thought_level persistent");
+    let goal_resp = client
+        .set_codex_goal(&sid, "Verify overnight test suite", Some(250_000))
+        .await
+        .expect("set_codex_goal");
+    assert_eq!(goal_resp["goal"]["status"], "active");
+
+    client
+        .send_prompt_text(sid.clone(), "start persistent check")
+        .await
+        .expect("send_prompt");
+
+    let mut saw_resting_with_goal = false;
+    let mut saw_autonomous_wakeup = false;
+    let mut saw_goal_completed = false;
+    let mut collected_text = String::new();
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                ClientEventV2::StateChanged {
+                    session_id,
+                    snapshot,
+                } if session_id == sid => {
+                    let has_persistent_goal = snapshot.background.as_ref().is_some_and(|bg| {
+                        bg.iter().any(|item| {
+                            matches!(
+                                item,
+                                v2::BackgroundWork::Other(o) if o.kind == "_codex/persistent_goal"
+                            )
+                        })
+                    });
+                    if snapshot.is_idle() && has_persistent_goal && !collected_text.is_empty() {
+                        saw_resting_with_goal = true;
+                    } else if saw_resting_with_goal
+                        && snapshot.foreground == ForegroundState::Running
+                        && has_persistent_goal
+                    {
+                        saw_autonomous_wakeup = true;
+                    } else if saw_autonomous_wakeup
+                        && snapshot.is_idle()
+                        && !has_persistent_goal
+                    {
+                        saw_goal_completed = true;
+                        break;
+                    }
+                }
+                ClientEventV2::SessionUpdate {
+                    session_id,
+                    update,
+                } if session_id == sid => {
+                    if let v2::SessionUpdate::AgentMessageChunk(chunk) = *update
+                        && let v2::ContentBlock::Text(t) = chunk.content
+                    {
+                        collected_text.push_str(&t.text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(res.is_ok(), "timed out waiting for codex persistent wakeup");
+    assert!(saw_resting_with_goal, "expected Idle/Resting with live _codex/persistent_goal");
+    assert!(saw_autonomous_wakeup, "expected autonomous Running wakeup");
+    assert!(saw_goal_completed, "expected goal completion clearing background work");
+    assert_eq!(collected_text, "pass1:effort=persistent|wakeup-verified");
+
+    let _ = client.close_session(sid).await;
+    let _ = client.close().await;
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}

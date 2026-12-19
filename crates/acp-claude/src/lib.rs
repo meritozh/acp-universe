@@ -1,0 +1,818 @@
+//! Pure Rust ACP adapter for Anthropic Claude Code via bidirectional `stream-json`.
+//!
+//! Spawns `claude -p --verbose --input-format stream-json --output-format stream-json --include-partial-messages`
+//! per ACP session and translates NDJSON events (`stream_event`, `assistant`, `user` tool results,
+//! `control_request`, `result`) directly into ACP v1 notifications and permission round-trips.
+
+pub mod protocol;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use acp_core::acp::{self, Client, ConnectTo};
+use acp_core::schema::{
+    AgentCapabilities, CancelNotification, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer, Meta, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionRequest, SessionId, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, ToolCallId,
+    ToolCallUpdate, ToolCallUpdateFields,
+};
+use acp_core::schema_v2 as v2;
+use acp_core::{
+    AgentBackend, CoreError, DualProtocolAgent, HarnessConfig, HarnessHealth, HarnessKind,
+    JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
+    interpret_permission_response, mcp_servers_to_claude_json, probe_harness,
+    standard_permission_options,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::{Mutex, oneshot};
+use tracing::{debug, trace, warn};
+use uuid::Uuid;
+
+use crate::protocol::{
+    build_allow_control_response, build_claude_args, build_control_request,
+    build_deny_control_response, build_user_message, claude_config_options,
+    claude_result_stop_reason, claude_tool_result_to_acp, claude_tool_use_to_acp, infer_tool_kind,
+    permission_mode_to_claude, translate_workflow_event,
+};
+
+/// Claude Code adapter configuration layered on top of [`HarnessConfig`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeConfig {
+    pub base: HarnessConfig,
+    /// Optional inline JSON string passed to `--mcp-config`.
+    pub mcp_config_json: Option<String>,
+    /// Pass `--bare` to skip local hooks/plugins/CLAUDE.md discovery.
+    pub bare: bool,
+    /// Claude-only toggle enabling Dynamic Workflows (`ultracode`) independently of effort level.
+    pub ultracode: bool,
+    /// Pass `--forward-subagent-text` so subagent output is forwarded with `parent_tool_use_id` (default `true`).
+    pub forward_subagent_text: bool,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            base: HarnessConfig::default(),
+            mcp_config_json: None,
+            bare: false,
+            ultracode: false,
+            forward_subagent_text: true,
+        }
+    }
+}
+
+impl From<HarnessConfig> for ClaudeConfig {
+    fn from(base: HarnessConfig) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
+struct ActiveTurnState {
+    cx: SessionContext,
+    completion_tx: Option<oneshot::Sender<acp::Result<PromptResponse>>>,
+    streamed_any_text: bool,
+    streamed_any_thought: bool,
+    announced_tools: HashSet<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct ClaudeSessionHandle {
+    session_id: String,
+    process: Arc<JsonLinesProcess>,
+    active_turn: Arc<Mutex<Option<ActiveTurnState>>>,
+    effort: Arc<Mutex<String>>,
+    ultracode: Arc<AtomicBool>,
+    /// Child subagent/task IDs announced by Dynamic Workflows so standard
+    /// `session/cancel(child_id)` routes to `stop_task` on the parent process.
+    subagent_ids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ClaudeSessionHandle {
+    fn spawn(
+        config: &ClaudeConfig,
+        cwd: PathBuf,
+        resume_id: Option<String>,
+        mcp_servers: &[McpServer],
+    ) -> acp::Result<Arc<Self>> {
+        let session_id = resume_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let merged_mcp =
+            mcp_servers_to_claude_json(mcp_servers, config.mcp_config_json.as_deref());
+
+        let binary = config.base.effective_binary(HarnessKind::Claude);
+        let args = build_claude_args(
+            &config.base,
+            resume_id.as_deref(),
+            resume_id.is_none().then_some(session_id.as_str()),
+            merged_mcp.as_deref(),
+            config.bare,
+            config.forward_subagent_text,
+        );
+
+        let (process, mut stdout_rx) =
+            JsonLinesProcess::spawn(&binary, &args, Some(&cwd), &config.base.env)
+                .map_err(acp::Error::from)?;
+        let process = Arc::new(process);
+        let active_turn: Arc<Mutex<Option<ActiveTurnState>>> = Arc::new(Mutex::new(None));
+        let subagent_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        let disp_process = Arc::clone(&process);
+        let disp_turn = Arc::clone(&active_turn);
+        let disp_subagents = Arc::clone(&subagent_ids);
+        let disp_session_id = session_id.clone();
+
+        tokio::spawn(async move {
+            while let Some(line) = stdout_rx.recv().await {
+                let event: Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(%err, %line, "ignoring non-JSON line from claude stdout");
+                        continue;
+                    }
+                };
+
+                if let Some(wf) = translate_workflow_event(&event) {
+                    handle_workflow_translation(&disp_session_id, wf, &disp_turn, &disp_subagents)
+                        .await;
+                    continue;
+                }
+
+                let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+                match event_type {
+                    "system" => {
+                        let subtype = event.get("subtype").and_then(Value::as_str);
+                        debug!(
+                            session_id = %disp_session_id,
+                            ?subtype,
+                            "claude system event"
+                        );
+                    }
+                    "stream_event" => {
+                        if let Some(inner) = event.get("event") {
+                            handle_stream_event(&disp_session_id, inner, &disp_turn).await;
+                        }
+                    }
+                    "assistant" => {
+                        handle_assistant_event(&disp_session_id, &event, &disp_turn).await;
+                    }
+                    "user" => {
+                        handle_user_tool_results(&disp_session_id, &event, &disp_turn).await;
+                    }
+                    "control_request" => {
+                        let proc_ref = Arc::clone(&disp_process);
+                        let turn_ref = Arc::clone(&disp_turn);
+                        let sid = disp_session_id.clone();
+                        tokio::spawn(async move {
+                            handle_control_request(&sid, &event, &proc_ref, &turn_ref).await;
+                        });
+                    }
+                    "result" => {
+                        let mut guard = disp_turn.lock().await;
+                        if let Some(mut turn) = guard.take() {
+                            let is_error = event
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let cancelled = turn.cancelled.load(Ordering::Relaxed);
+                            let outcome = if is_error && !cancelled {
+                                let detail = event
+                                    .get("result")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("claude turn failed");
+                                Err(acp::Error::internal_error().data(detail.to_owned()))
+                            } else {
+                                let stop_reason = claude_result_stop_reason(&event, cancelled);
+                                Ok(PromptResponse::new(stop_reason))
+                            };
+                            if let Some(tx) = turn.completion_tx.take() {
+                                let _ = tx.send(outcome);
+                            }
+                        }
+                    }
+                    other => {
+                        trace!(event_type = other, "unhandled claude stream-json event");
+                    }
+                }
+            }
+
+            // Process exited: fail any active turn cleanly with captured stderr.
+            let stderr = disp_process.stderr_snapshot();
+            if let Some(mut turn) = disp_turn.lock().await.take()
+                && let Some(tx) = turn.completion_tx.take()
+            {
+                let _ = tx.send(Err(acp::Error::internal_error().data(format!(
+                    "claude process exited unexpectedly (stderr: {stderr})"
+                ))));
+            }
+        });
+
+        let initial_effort = config
+            .base
+            .effort
+            .clone()
+            .unwrap_or_else(|| "high".to_owned());
+
+        Ok(Arc::new(Self {
+            session_id,
+            process,
+            active_turn,
+            effort: Arc::new(Mutex::new(initial_effort)),
+            ultracode: Arc::new(AtomicBool::new(config.ultracode)),
+            subagent_ids,
+        }))
+    }
+}
+
+async fn handle_workflow_translation(
+    session_id: &str,
+    wf: crate::protocol::WorkflowEventTranslation,
+    active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+    subagent_ids: &Arc<Mutex<HashSet<String>>>,
+) {
+    let cx = active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| turn.cx.clone());
+    let Some(cx) = cx else {
+        return;
+    };
+
+    if let Some(tool_update) = wf.tool_update {
+        let _ = cx.send_tool_call_update(SessionId::new(session_id.to_owned()), tool_update);
+    }
+    if let Some(wf_id) = wf.workflow_tool_id {
+        let bg_tool = v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
+            v2::ToolCallId::new(wf_id),
+        ));
+        if wf.workflow_active {
+            let _ = cx.register_background_work(SessionId::new(session_id.to_owned()), bg_tool);
+        } else {
+            let _ = cx.complete_background_work(SessionId::new(session_id.to_owned()), &bg_tool);
+        }
+    }
+    if let Some(plan) = wf.plan {
+        let _ = cx.send_plan(SessionId::new(session_id.to_owned()), plan);
+    }
+    for (child_id, sub_update, active) in wf.subagent_updates {
+        subagent_ids.lock().await.insert(child_id.clone());
+        let _ = cx.send_subagent_update(SessionId::new(session_id.to_owned()), sub_update);
+        let bg_sub = v2::BackgroundWork::Subagent(v2::BackgroundSubagent::new(
+            v2::SessionId::new(child_id),
+        ));
+        if active {
+            let _ = cx.register_background_work(SessionId::new(session_id.to_owned()), bg_sub);
+        } else {
+            let _ = cx.complete_background_work(SessionId::new(session_id.to_owned()), &bg_sub);
+        }
+    }
+}
+
+async fn handle_stream_event(
+    session_id: &str,
+    inner: &Value,
+    active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+) {
+    let inner_type = inner.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut guard = active_turn.lock().await;
+    let Some(turn) = guard.as_mut() else {
+        return;
+    };
+
+    match inner_type {
+        "content_block_start" => {
+            if let Some(block) = inner.get("content_block")
+                && block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && let Some(call) = claude_tool_use_to_acp(block)
+            {
+                turn.announced_tools.insert(call.tool_call_id.0.to_string());
+                let _ = turn.cx.send_tool_call(SessionId::new(session_id), call);
+            }
+        }
+        "content_block_delta" => {
+            let Some(delta) = inner.get("delta") else {
+                return;
+            };
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(text) = delta.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        turn.streamed_any_text = true;
+                        let _ = turn.cx.send_text_chunk(SessionId::new(session_id), text);
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
+                        && !thinking.is_empty()
+                    {
+                        turn.streamed_any_thought = true;
+                        let _ = turn
+                            .cx
+                            .send_thought_chunk(SessionId::new(session_id), thinking);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_assistant_event(
+    session_id: &str,
+    event: &Value,
+    active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+) {
+    let Some(blocks) = event.pointer("/message/content").and_then(Value::as_array) else {
+        return;
+    };
+    let mut guard = active_turn.lock().await;
+    let Some(turn) = guard.as_mut() else {
+        return;
+    };
+
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") if !turn.streamed_any_text => {
+                if let Some(text) = block.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    let _ = turn.cx.send_text_chunk(SessionId::new(session_id), text);
+                }
+            }
+            Some("thinking") if !turn.streamed_any_thought => {
+                if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    let _ = turn.cx.send_thought_chunk(SessionId::new(session_id), text);
+                }
+            }
+            Some("tool_use") => {
+                if let Some(call) = claude_tool_use_to_acp(block) {
+                    let id = call.tool_call_id.0.to_string();
+                    if turn.announced_tools.insert(id) {
+                        let _ = turn.cx.send_tool_call(SessionId::new(session_id), call);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Reset per-message streaming flags so subsequent assistant turns within the
+    // same prompt (after tool results) still work cleanly.
+    turn.streamed_any_text = false;
+    turn.streamed_any_thought = false;
+}
+
+async fn handle_user_tool_results(
+    session_id: &str,
+    event: &Value,
+    active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+) {
+    let Some(blocks) = event.pointer("/message/content").and_then(Value::as_array) else {
+        return;
+    };
+    let guard = active_turn.lock().await;
+    let Some(turn) = guard.as_ref() else {
+        return;
+    };
+
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+            && let Some(update) = claude_tool_result_to_acp(block)
+        {
+            let _ = turn
+                .cx
+                .send_tool_call_update(SessionId::new(session_id), update);
+        }
+    }
+}
+
+async fn handle_control_request(
+    session_id: &str,
+    event: &Value,
+    process: &Arc<JsonLinesProcess>,
+    active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+) {
+    let Some(request_id) = event.get("request_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(req) = event.get("request") else {
+        return;
+    };
+    let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if subtype != "can_use_tool" {
+        let resp = build_deny_control_response(
+            request_id,
+            &format!("unsupported claude control request subtype: {subtype}"),
+            false,
+        );
+        let _ = process.send_json(&resp);
+        return;
+    }
+
+    let tool_name = req
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("Tool");
+    let tool_input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    let tool_use_id = req
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .unwrap_or(request_id);
+
+    let cx = active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| turn.cx.clone());
+
+    let decision = if let Some(cx) = cx {
+        let options = standard_permission_options();
+        let acp_req = RequestPermissionRequest::new(
+            SessionId::new(session_id.to_owned()),
+            ToolCallUpdate::new(
+                ToolCallId::new(tool_use_id.to_owned()),
+                ToolCallUpdateFields::new()
+                    .title(format!("Allow {tool_name}"))
+                    .name(tool_name.to_owned())
+                    .kind(infer_tool_kind(tool_name))
+                    .raw_input(tool_input.clone()),
+            ),
+            options.clone(),
+        );
+        match cx.request_permission(acp_req).await {
+            Ok(resp) => interpret_permission_response(&resp, &options),
+            Err(err) => {
+                warn!(%err, "ACP client permission request failed; denying Claude tool");
+                PermissionDecision::RejectOnce
+            }
+        }
+    } else {
+        PermissionDecision::RejectOnce
+    };
+
+    let control_reply = match decision {
+        PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => {
+            build_allow_control_response(request_id, tool_input)
+        }
+        PermissionDecision::RejectOnce | PermissionDecision::RejectAlways => {
+            build_deny_control_response(request_id, "Denied by ACP client", false)
+        }
+        PermissionDecision::Cancelled => {
+            build_deny_control_response(request_id, "Cancelled by ACP client", true)
+        }
+    };
+    let _ = process.send_json(&control_reply);
+}
+
+/// Pure Rust [`AgentBackend`] driving Claude Code's bidirectional `stream-json` protocol.
+pub struct ClaudeBackend {
+    config: ClaudeConfig,
+    sessions: Mutex<HashMap<String, Arc<ClaudeSessionHandle>>>,
+}
+
+impl ClaudeBackend {
+    #[must_use]
+    pub fn new(config: ClaudeConfig) -> Self {
+        Self {
+            config,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<_> = self.sessions.lock().await.drain().collect();
+        for (_, session) in drained {
+            session.process.shutdown().await;
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for ClaudeBackend {
+    fn info(&self) -> Implementation {
+        Implementation::new("acp-claude", env!("CARGO_PKG_VERSION"))
+            .title("ACP Universe Claude Code Adapter".to_owned())
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::new()
+            .load_session(true)
+            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
+            .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
+    }
+
+    fn capabilities_meta(&self) -> Option<Meta> {
+        let mut meta = Map::new();
+        meta.insert(
+            "anthropic".to_owned(),
+            json!({
+                "dynamicWorkflows": true,
+                "ultracode": true,
+                "subagentStreaming": self.config.forward_subagent_text,
+                "extMethods": ["_anthropic/workflow/stop_task"]
+            }),
+        );
+        Some(meta)
+    }
+
+    async fn initialize(&self, req: InitializeRequest) -> acp::Result<InitializeResponse> {
+        let mut caps = self.capabilities();
+        if let Some(meta) = self.capabilities_meta() {
+            caps = caps.meta(meta);
+        }
+        Ok(InitializeResponse::new(req.protocol_version)
+            .agent_info(self.info())
+            .agent_capabilities(caps))
+    }
+
+    async fn new_session(
+        &self,
+        req: NewSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<NewSessionResponse> {
+        let handle = ClaudeSessionHandle::spawn(&self.config, req.cwd, None, &req.mcp_servers)?;
+        let session_id = handle.session_id.clone();
+        let effort = handle.effort.lock().await.clone();
+        let ultracode = handle.ultracode.load(Ordering::Relaxed);
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), handle);
+        Ok(NewSessionResponse::new(SessionId::new(session_id))
+            .config_options(claude_config_options(&effort, ultracode)))
+    }
+
+    async fn load_session(
+        &self,
+        req: LoadSessionRequest,
+        _cx: SessionContext,
+    ) -> acp::Result<LoadSessionResponse> {
+        let id = req.session_id.0.to_string();
+        let handle = ClaudeSessionHandle::spawn(
+            &self.config,
+            req.cwd,
+            Some(id.clone()),
+            &req.mcp_servers,
+        )?;
+        self.sessions.lock().await.insert(id, handle);
+        Ok(LoadSessionResponse::new())
+    }
+
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+        let session_id = req.session_id.0.to_string();
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+
+        let (completion_tx, completion_rx) = oneshot::channel();
+        {
+            let mut active = session.active_turn.lock().await;
+            *active = Some(ActiveTurnState {
+                cx,
+                completion_tx: Some(completion_tx),
+                streamed_any_text: false,
+                streamed_any_thought: false,
+                announced_tools: HashSet::new(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+
+        let user_msg = build_user_message(&req.prompt);
+        if let Err(err) = session.process.send_json(&user_msg) {
+            *session.active_turn.lock().await = None;
+            return Err(err.into());
+        }
+
+        completion_rx
+            .await
+            .map_err(|_| acp::Error::internal_error().data("claude turn completion channel closed"))?
+    }
+
+    async fn cancel(&self, notif: CancelNotification) -> acp::Result<()> {
+        let target_id = notif.session_id.0.to_string();
+        let sessions = self.sessions.lock().await;
+
+        // 1. Direct parent session cancel -> interrupt whole turn
+        if let Some(session) = sessions.get(&target_id).cloned() {
+            drop(sessions);
+            if let Some(active) = session.active_turn.lock().await.as_ref() {
+                active.cancelled.store(true, Ordering::Relaxed);
+            }
+            let req = build_control_request(
+                &Uuid::new_v4().to_string(),
+                json!({ "subtype": "interrupt" }),
+            );
+            let _ = session.process.send_json(&req);
+            return Ok(());
+        }
+
+        // 2. Child subagent session cancel (standard ACP `session/cancel(child_id)`) -> fine-grained `stop_task`
+        for session in sessions.values() {
+            if session.subagent_ids.lock().await.contains(&target_id) {
+                let req = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({
+                        "subtype": "stop_task",
+                        "task_id": target_id,
+                    }),
+                );
+                let _ = session.process.send_json(&req);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_config_option(
+        &self,
+        req: SetSessionConfigOptionRequest,
+        cx: SessionContext,
+    ) -> acp::Result<SetSessionConfigOptionResponse> {
+        let session_id = req.session_id.0.to_string();
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+
+        match req.config_id.0.as_ref() {
+            "thought_level" => {
+                let Some(val) = req.value.as_value_id() else {
+                    return Err(acp::Error::invalid_params()
+                        .data("`thought_level` expects a select value id"));
+                };
+                let level = val.0.as_ref();
+                if !matches!(level, "low" | "medium" | "high" | "xhigh" | "max") {
+                    return Err(acp::Error::invalid_params().data(format!(
+                        "invalid Claude thought_level `{level}`; expected low|medium|high|xhigh|max"
+                    )));
+                }
+                *session.effort.lock().await = level.to_owned();
+                let ctrl = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({
+                        "subtype": "set_effort",
+                        "effort": level,
+                    }),
+                );
+                let _ = session.process.send_json(&ctrl);
+            }
+            "ultracode" => {
+                let Some(enabled) = req.value.as_bool() else {
+                    return Err(acp::Error::invalid_params()
+                        .data("`ultracode` expects a boolean value (Claude-only)"));
+                };
+                session.ultracode.store(enabled, Ordering::Relaxed);
+                let ctrl = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({
+                        "subtype": "set_ultracode",
+                        "enabled": enabled,
+                    }),
+                );
+                let _ = session.process.send_json(&ctrl);
+            }
+            other => {
+                return Err(acp::Error::invalid_params()
+                    .data(format!("unknown Claude config option `{other}`")));
+            }
+        }
+
+        let effort = session.effort.lock().await.clone();
+        let ultracode = session.ultracode.load(Ordering::Relaxed);
+        let options = claude_config_options(&effort, ultracode);
+        let _ = cx.send_config_options(SessionId::new(session_id), options.clone());
+        Ok(SetSessionConfigOptionResponse::new(options))
+    }
+
+    async fn ext_request(
+        &self,
+        method: &str,
+        params: Value,
+        _cx: SessionContext,
+    ) -> acp::Result<Value> {
+        match method {
+            "_anthropic/workflow/stop_task" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| acp::Error::invalid_params().data("missing `sessionId`"))?;
+                let task_id = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| acp::Error::invalid_params().data("missing `taskId`"))?;
+                let session = self
+                    .sessions
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::SessionNotFound(session_id.to_owned()))?;
+                let req = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({
+                        "subtype": "stop_task",
+                        "task_id": task_id,
+                    }),
+                );
+                session.process.send_json(&req).map_err(acp::Error::from)?;
+                Ok(json!({ "stopped": true, "taskId": task_id }))
+            }
+            other => Err(acp::Error::method_not_found()
+                .data(format!("unsupported Claude extension method `{other}`"))),
+        }
+    }
+
+    async fn set_session_mode(
+        &self,
+        req: SetSessionModeRequest,
+    ) -> acp::Result<SetSessionModeResponse> {
+        let session_id = req.session_id.0.to_string();
+        let mode: PermissionMode = req
+            .mode_id
+            .0
+            .parse()
+            .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::SessionNotFound(session_id))?;
+
+        let ctrl = build_control_request(
+            &Uuid::new_v4().to_string(),
+            json!({
+                "subtype": "set_permission_mode",
+                "mode": permission_mode_to_claude(mode),
+            }),
+        );
+        session.process.send_json(&ctrl).map_err(acp::Error::from)?;
+        Ok(SetSessionModeResponse::new())
+    }
+}
+
+/// Top-level Claude Code ACP agent component implementing [`ConnectTo<Client>`]
+/// for both ACP v1 and ACP v2 clients via [`DualProtocolAgent`].
+#[derive(Clone)]
+pub struct ClaudeAgent {
+    config: ClaudeConfig,
+    inner: DualProtocolAgent<ClaudeBackend>,
+}
+
+impl ClaudeAgent {
+    #[must_use]
+    pub fn new(config: ClaudeConfig) -> Self {
+        let inner = DualProtocolAgent::new(ClaudeBackend::new(config.clone()));
+        Self { config, inner }
+    }
+
+    #[must_use]
+    pub fn from_harness_config(config: HarnessConfig) -> Self {
+        Self::new(ClaudeConfig::from(config))
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ClaudeConfig {
+        &self.config
+    }
+
+    /// Probe whether `claude` is installed locally and report its version.
+    pub async fn health(&self) -> HarnessHealth {
+        probe_harness(HarnessKind::Claude, &self.config.base).await
+    }
+}
+
+impl Default for ClaudeAgent {
+    fn default() -> Self {
+        Self::new(ClaudeConfig::default())
+    }
+}
+
+impl ConnectTo<Client> for ClaudeAgent {
+    async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
+        self.inner.connect_to(client).await
+    }
+}

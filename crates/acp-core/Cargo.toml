@@ -1,0 +1,17 @@
+[package]
+name = "acp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core ACP abstractions, JSON-RPC framing, process lifecycle, and normalized harness traits"
+
+[dependencies]
+agent-client-protocol.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

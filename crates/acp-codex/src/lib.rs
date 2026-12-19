@@ -1,0 +1,978 @@
+//! Pure Rust ACP adapter for OpenAI Codex via `codex app-server`.
+//!
+//! Spawns `codex app-server` over stdio (JSON-RPC 2.0) and translates between
+//! ACP v1 (`initialize`, `session/new`, `session/load`, `session/prompt`,
+//! `session/cancel`, `session/update`, `session/request_permission`) and Codex's
+//! native `thread/*`, `turn/*`, `item/*`, and approval RPCs.
+
+pub mod protocol;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use acp_core::acp::{self, Client, ConnectTo};
+use acp_core::schema::{
+    AgentCapabilities, CancelNotification, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, LoadSessionResponse, McpCapabilities, Meta, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionRequest, SessionId, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+};
+use acp_core::schema_v2 as v2;
+use acp_core::{
+    AgentBackend, CoreError, DualProtocolAgent, HarnessConfig, HarnessHealth, HarnessKind,
+    JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
+    interpret_permission_response, mcp_servers_to_codex_config, probe_harness,
+    standard_permission_options,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::{Mutex, oneshot};
+use tracing::{debug, trace, warn};
+
+use crate::protocol::{
+    CODEX_PERSISTENT_GOAL_KIND, IncomingRpcMessage, codex_config_options,
+    codex_goal_to_background_work, codex_item_completed_to_update, codex_item_to_tool_call,
+    codex_plan_to_acp, content_blocks_to_codex_inputs, permission_mode_to_codex,
+};
+
+/// Codex adapter configuration layered on top of [`HarnessConfig`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodexConfig {
+    pub base: HarnessConfig,
+    /// Optional Codex feature flags passed via `--enable <FEATURE>`.
+    pub enable_features: Vec<String>,
+    /// Connect to the persistent background `codex app-server daemon` via
+    /// `codex app-server proxy` instead of spawning an ephemeral server process.
+    pub use_daemon: bool,
+    /// Optional Unix domain socket path passed to `codex app-server proxy --sock <PATH>`.
+    pub daemon_socket: Option<PathBuf>,
+}
+
+impl From<HarnessConfig> for CodexConfig {
+    fn from(base: HarnessConfig) -> Self {
+        Self {
+            base,
+            enable_features: Vec::new(),
+            use_daemon: false,
+            daemon_socket: None,
+        }
+    }
+}
+
+struct ActiveTurn {
+    turn_id: Option<String>,
+    cx: SessionContext,
+    completion_tx: Option<oneshot::Sender<acp::Result<PromptResponse>>>,
+}
+
+struct CodexSessionState {
+    cwd: PathBuf,
+    permission_mode: PermissionMode,
+    effort: String,
+    /// Persistent session context retained across Resting/wakeup cycles in GPT-6.3 Astra Persistent Mode.
+    cx: SessionContext,
+}
+
+struct AppServerHandle {
+    process: Arc<JsonLinesProcess>,
+    next_id: AtomicI64,
+    pending_requests: Arc<Mutex<HashMap<i64, oneshot::Sender<acp::Result<Value>>>>>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    sessions: Arc<Mutex<HashMap<String, CodexSessionState>>>,
+}
+
+impl AppServerHandle {
+    async fn start(config: &CodexConfig) -> acp::Result<Arc<Self>> {
+        let binary = config.base.effective_binary(HarnessKind::Codex);
+        let mut args = vec!["app-server".to_owned()];
+        if config.use_daemon {
+            args.push("proxy".to_owned());
+            if let Some(sock) = &config.daemon_socket {
+                args.push("--sock".to_owned());
+                args.push(sock.to_string_lossy().into_owned());
+            }
+        }
+        for feat in &config.enable_features {
+            args.push("--enable".to_owned());
+            args.push(feat.clone());
+        }
+        args.extend(config.base.extra_args.iter().cloned());
+
+        let (process, mut stdout_rx) =
+            JsonLinesProcess::spawn(&binary, &args, config.base.cwd.as_deref(), &config.base.env)
+                .map_err(acp::Error::from)?;
+
+        let process = Arc::new(process);
+        let pending_requests: Arc<Mutex<HashMap<i64, oneshot::Sender<acp::Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_turns: Arc<Mutex<HashMap<String, ActiveTurn>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, CodexSessionState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Background dispatcher for all messages arriving from `codex app-server`.
+        let disp_process = Arc::clone(&process);
+        let disp_pending = Arc::clone(&pending_requests);
+        let disp_turns = Arc::clone(&active_turns);
+        let disp_sessions = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            while let Some(line) = stdout_rx.recv().await {
+                let msg: IncomingRpcMessage = match serde_json::from_str(&line) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        warn!(%err, %line, "ignoring non-JSON-RPC line from codex app-server");
+                        continue;
+                    }
+                };
+
+                match (msg.id, msg.method) {
+                    // Response to one of our outgoing JSON-RPC requests
+                    (Some(id), None) => {
+                        if let Some(num_id) = id.as_i64()
+                            && let Some(tx) = disp_pending.lock().await.remove(&num_id)
+                        {
+                            let outcome = if let Some(err) = msg.error {
+                                Err(acp::Error::internal_error()
+                                    .data(format!("codex rpc error {}: {}", err.code, err.message)))
+                            } else {
+                                Ok(msg.result.unwrap_or(Value::Null))
+                            };
+                            let _ = tx.send(outcome);
+                        }
+                    }
+                    // Server notification (streaming deltas, item updates, goals, autonomous wakeups)
+                    (None, Some(method)) => {
+                        let params = msg.params.unwrap_or(Value::Null);
+                        handle_server_notification(&method, &params, &disp_turns, &disp_sessions)
+                            .await;
+                    }
+                    // Server request (interactive approvals, dynamic tool calls)
+                    (Some(req_id), Some(method)) => {
+                        let params = msg.params.unwrap_or(Value::Null);
+                        let proc_ref = Arc::clone(&disp_process);
+                        let turns_ref = Arc::clone(&disp_turns);
+                        let sessions_ref = Arc::clone(&disp_sessions);
+                        tokio::spawn(async move {
+                            handle_server_request(
+                                req_id,
+                                &method,
+                                &params,
+                                &proc_ref,
+                                &turns_ref,
+                                &sessions_ref,
+                            )
+                            .await;
+                        });
+                    }
+                    (None, None) => {}
+                }
+            }
+
+            // Subprocess exited: fail any in-flight requests and turns cleanly.
+            let stderr = disp_process.stderr_snapshot();
+            let err_msg = format!("codex app-server disconnected (stderr: {stderr})");
+            for (_, tx) in disp_pending.lock().await.drain() {
+                let _ = tx.send(Err(acp::Error::internal_error().data(err_msg.clone())));
+            }
+            for (_, mut turn) in disp_turns.lock().await.drain() {
+                if let Some(tx) = turn.completion_tx.take() {
+                    let _ = tx.send(Err(acp::Error::internal_error().data(err_msg.clone())));
+                }
+            }
+        });
+
+        let handle = Arc::new(Self {
+            process,
+            next_id: AtomicI64::new(1),
+            pending_requests,
+            active_turns,
+            sessions,
+        });
+
+        // Perform Codex app-server `initialize` + `initialized` handshake.
+        let init_res = handle
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "acp-codex",
+                        "title": "ACP Universe Codex Adapter",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "experimentalApi": true
+                    }
+                }),
+            )
+            .await?;
+        debug!(?init_res, "codex app-server initialized");
+
+        handle.notify("initialized", json!({}))?;
+        Ok(handle)
+    }
+
+    async fn request(&self, method: &str, params: Value) -> acp::Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_requests.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.process.send_json(&payload) {
+            self.pending_requests.lock().await.remove(&id);
+            return Err(err.into());
+        }
+
+        rx.await
+            .map_err(|_| acp::Error::internal_error().data("codex request channel closed"))?
+    }
+
+    fn notify(&self, method: &str, params: Value) -> acp::Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.process.send_json(&payload).map_err(acp::Error::from)
+    }
+}
+
+async fn resolve_session_cx(
+    thread_id: &str,
+    active_turns: &Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    sessions: &Arc<Mutex<HashMap<String, CodexSessionState>>>,
+) -> Option<SessionContext> {
+    if let Some(cx) = active_turns
+        .lock()
+        .await
+        .get(thread_id)
+        .map(|t| t.cx.clone())
+    {
+        return Some(cx);
+    }
+    sessions
+        .lock()
+        .await
+        .get(thread_id)
+        .map(|s| s.cx.clone())
+}
+
+async fn handle_server_notification(
+    method: &str,
+    params: &Value,
+    active_turns: &Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    sessions: &Arc<Mutex<HashMap<String, CodexSessionState>>>,
+) {
+    let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+        trace!(method, "ignoring threadless codex notification");
+        return;
+    };
+
+    match method {
+        "turn/started" => {
+            // In GPT-6.3 Astra Persistent Mode, Codex autonomously wakes up from Resting
+            // and starts new turns without an explicit client `session/prompt`.
+            let has_explicit_turn = active_turns.lock().await.contains_key(thread_id);
+            if !has_explicit_turn
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.notify_foreground_running(SessionId::new(thread_id.to_owned()));
+            }
+        }
+        "thread/goal/updated" => {
+            if let Some(goal) = params.get("goal")
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let bg = codex_goal_to_background_work(goal);
+                let _ = cx.upsert_other_background_work(
+                    SessionId::new(thread_id.to_owned()),
+                    CODEX_PERSISTENT_GOAL_KIND,
+                    bg,
+                );
+            }
+        }
+        "thread/goal/cleared" => {
+            if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
+                let _ = cx.upsert_other_background_work(
+                    SessionId::new(thread_id.to_owned()),
+                    CODEX_PERSISTENT_GOAL_KIND,
+                    None,
+                );
+            }
+        }
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_text_chunk(SessionId::new(thread_id), delta);
+            }
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_thought_chunk(SessionId::new(thread_id), delta);
+            }
+        }
+        "item/started" => {
+            if let Some(item) = params.get("item")
+                && let Some(tool_call) = codex_item_to_tool_call(item)
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_tool_call(SessionId::new(thread_id), tool_call);
+            }
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            if let (Some(item_id), Some(delta)) = (
+                params.get("itemId").and_then(Value::as_str),
+                params.get("delta").and_then(Value::as_str),
+            ) && !delta.is_empty()
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let update = ToolCallUpdate::new(
+                    ToolCallId::new(item_id.to_owned()),
+                    ToolCallUpdateFields::new()
+                        .content(vec![ToolCallContent::from(delta.to_owned())]),
+                );
+                let _ = cx.send_tool_call_update(SessionId::new(thread_id), update);
+            }
+        }
+        "item/completed" => {
+            if let Some(item) = params.get("item")
+                && let Some(update) = codex_item_completed_to_update(item)
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_tool_call_update(SessionId::new(thread_id), update);
+            }
+        }
+        "turn/plan/updated" => {
+            if let Some(plan) = codex_plan_to_acp(params)
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_plan(SessionId::new(thread_id), plan);
+            }
+        }
+        "turn/completed" => {
+            let status = params
+                .pointer("/turn/status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let outcome = match status {
+                "completed" => Ok(PromptResponse::new(StopReason::EndTurn)),
+                "interrupted" => Ok(PromptResponse::new(StopReason::Cancelled)),
+                "failed" => {
+                    let err_detail = params
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex turn failed");
+                    Err(acp::Error::internal_error().data(err_detail.to_owned()))
+                }
+                _ => Ok(PromptResponse::new(StopReason::EndTurn)),
+            };
+            if let Some(mut turn) = active_turns.lock().await.remove(thread_id) {
+                if let Some(tx) = turn.completion_tx.take() {
+                    let _ = tx.send(outcome);
+                }
+            } else if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
+                // Autonomous Persistent Mode turn finished -> return to Resting (`Idle` + live goal).
+                let v2_stop = match status {
+                    "interrupted" => Some(v2::StopReason::Cancelled),
+                    "failed" => Some(v2::StopReason::Refusal),
+                    _ => Some(v2::StopReason::EndTurn),
+                };
+                let _ = cx.notify_foreground_idle(SessionId::new(thread_id.to_owned()), v2_stop);
+            }
+        }
+        _ => {
+            trace!(method, thread_id, "unhandled codex notification");
+        }
+    }
+}
+
+async fn handle_server_request(
+    req_id: Value,
+    method: &str,
+    params: &Value,
+    process: &Arc<JsonLinesProcess>,
+    active_turns: &Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    sessions: &Arc<Mutex<HashMap<String, CodexSessionState>>>,
+) {
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let cx = resolve_session_cx(thread_id, active_turns, sessions).await;
+
+    let result = match method {
+        "item/commandExecution/requestApproval" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("command");
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("Run command");
+            let decision = ask_client_permission(
+                cx.as_ref(),
+                thread_id,
+                item_id,
+                format!("Run `{command}`"),
+                "commandExecution",
+                ToolKind::Execute,
+                params.clone(),
+            )
+            .await;
+            let codex_decision = match decision {
+                PermissionDecision::AllowOnce => "accept",
+                PermissionDecision::AllowAlways => "acceptForSession",
+                PermissionDecision::RejectOnce | PermissionDecision::RejectAlways => "decline",
+                PermissionDecision::Cancelled => "cancel",
+            };
+            json!({ "decision": codex_decision })
+        }
+        "item/fileChange/requestApproval" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("file_change");
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Apply file changes");
+            let decision = ask_client_permission(
+                cx.as_ref(),
+                thread_id,
+                item_id,
+                reason.to_owned(),
+                "fileChange",
+                ToolKind::Edit,
+                params.clone(),
+            )
+            .await;
+            let codex_decision = match decision {
+                PermissionDecision::AllowOnce => "accept",
+                PermissionDecision::AllowAlways => "acceptForSession",
+                PermissionDecision::RejectOnce | PermissionDecision::RejectAlways => "decline",
+                PermissionDecision::Cancelled => "cancel",
+            };
+            json!({ "decision": codex_decision })
+        }
+        "item/permissions/requestApproval" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("permissions");
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Additional permissions requested");
+            let decision = ask_client_permission(
+                cx.as_ref(),
+                thread_id,
+                item_id,
+                reason.to_owned(),
+                "permissions",
+                ToolKind::Other,
+                params.clone(),
+            )
+            .await;
+            match decision {
+                PermissionDecision::AllowOnce => json!({
+                    "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "turn"
+                }),
+                PermissionDecision::AllowAlways => json!({
+                    "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "session"
+                }),
+                _ => json!({
+                    "permissions": {},
+                    "scope": "turn"
+                }),
+            }
+        }
+        other => {
+            warn!(method = other, "unsupported codex server request");
+            let err_reply = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not supported by acp-codex: {other}")
+                }
+            });
+            let _ = process.send_json(&err_reply);
+            return;
+        }
+    };
+
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": result,
+    });
+    let _ = process.send_json(&reply);
+}
+
+async fn ask_client_permission(
+    cx: Option<&SessionContext>,
+    thread_id: &str,
+    item_id: &str,
+    title: String,
+    name: &str,
+    kind: ToolKind,
+    raw_input: Value,
+) -> PermissionDecision {
+    let Some(cx) = cx else {
+        return PermissionDecision::RejectOnce;
+    };
+    let options = standard_permission_options();
+    let req = RequestPermissionRequest::new(
+        SessionId::new(thread_id.to_owned()),
+        ToolCallUpdate::new(
+            ToolCallId::new(item_id.to_owned()),
+            ToolCallUpdateFields::new()
+                .title(title)
+                .name(name.to_owned())
+                .kind(kind)
+                .raw_input(raw_input),
+        ),
+        options.clone(),
+    );
+    match cx.request_permission(req).await {
+        Ok(resp) => interpret_permission_response(&resp, &options),
+        Err(err) => {
+            warn!(%err, "ACP client permission request failed; rejecting");
+            PermissionDecision::RejectOnce
+        }
+    }
+}
+
+/// Pure Rust [`AgentBackend`] driving `codex app-server`.
+pub struct CodexBackend {
+    config: CodexConfig,
+    server: Mutex<Option<Arc<AppServerHandle>>>,
+}
+
+impl CodexBackend {
+    #[must_use]
+    pub fn new(config: CodexConfig) -> Self {
+        Self {
+            config,
+            server: Mutex::new(None),
+        }
+    }
+
+    async fn ensure_server(&self) -> acp::Result<Arc<AppServerHandle>> {
+        let mut guard = self.server.lock().await;
+        if let Some(handle) = guard.as_ref() {
+            return Ok(Arc::clone(handle));
+        }
+        let handle = AppServerHandle::start(&self.config).await?;
+        *guard = Some(Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(handle) = self.server.lock().await.take() {
+            handle.process.shutdown().await;
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for CodexBackend {
+    fn info(&self) -> Implementation {
+        Implementation::new("acp-codex", env!("CARGO_PKG_VERSION"))
+            .title("ACP Universe Codex Adapter".to_owned())
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::new()
+            .load_session(true)
+            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
+            .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
+    }
+
+    fn capabilities_meta(&self) -> Option<Meta> {
+        let mut meta = Map::new();
+        meta.insert(
+            "codex".to_owned(),
+            json!({
+                "persistentMode": true,
+                "daemonProxy": self.config.use_daemon,
+                "extMethods": ["_codex/goal/set", "_codex/goal/get", "_codex/goal/clear"]
+            }),
+        );
+        Some(meta)
+    }
+
+    async fn initialize(&self, req: InitializeRequest) -> acp::Result<InitializeResponse> {
+        let _ = self.ensure_server().await?;
+        let mut caps = self.capabilities();
+        if let Some(meta) = self.capabilities_meta() {
+            caps = caps.meta(meta);
+        }
+        Ok(InitializeResponse::new(req.protocol_version)
+            .agent_info(self.info())
+            .agent_capabilities(caps))
+    }
+
+    async fn new_session(
+        &self,
+        req: NewSessionRequest,
+        cx: SessionContext,
+    ) -> acp::Result<NewSessionResponse> {
+        let server = self.ensure_server().await?;
+        let (approval_policy, sandbox) = permission_mode_to_codex(self.config.base.permission_mode);
+
+        let mut params = json!({
+            "cwd": req.cwd.to_string_lossy(),
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+            "serviceName": "acp-universe",
+        });
+        if let Some(model) = &self.config.base.model {
+            params["model"] = json!(model);
+        }
+        if let Some(mcp_cfg) = mcp_servers_to_codex_config(&req.mcp_servers) {
+            params["config"] = json!({ "mcp_servers": mcp_cfg });
+        }
+
+        let resp = server.request("thread/start", params).await?;
+        let thread_id = resp
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Protocol(format!("codex thread/start missing thread.id: {resp}"))
+            })?
+            .to_owned();
+
+        let initial_effort = self
+            .config
+            .base
+            .effort
+            .clone()
+            .unwrap_or_else(|| "high".to_owned());
+
+        server.sessions.lock().await.insert(
+            thread_id.clone(),
+            CodexSessionState {
+                cwd: req.cwd,
+                permission_mode: self.config.base.permission_mode,
+                effort: initial_effort.clone(),
+                cx,
+            },
+        );
+
+        Ok(NewSessionResponse::new(SessionId::new(thread_id))
+            .config_options(codex_config_options(&initial_effort)))
+    }
+
+    async fn load_session(
+        &self,
+        req: LoadSessionRequest,
+        cx: SessionContext,
+    ) -> acp::Result<LoadSessionResponse> {
+        let server = self.ensure_server().await?;
+        let thread_id = req.session_id.0.to_string();
+        let (approval_policy, sandbox) = permission_mode_to_codex(self.config.base.permission_mode);
+
+        let mut params = json!({
+            "threadId": thread_id,
+            "cwd": req.cwd.to_string_lossy(),
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+        });
+        if let Some(model) = &self.config.base.model {
+            params["model"] = json!(model);
+        }
+        if let Some(mcp_cfg) = mcp_servers_to_codex_config(&req.mcp_servers) {
+            params["config"] = json!({ "mcp_servers": mcp_cfg });
+        }
+
+        let _ = server.request("thread/resume", params).await?;
+        let initial_effort = self
+            .config
+            .base
+            .effort
+            .clone()
+            .unwrap_or_else(|| "high".to_owned());
+        server.sessions.lock().await.insert(
+            thread_id,
+            CodexSessionState {
+                cwd: req.cwd,
+                permission_mode: self.config.base.permission_mode,
+                effort: initial_effort.clone(),
+                cx,
+            },
+        );
+
+        Ok(LoadSessionResponse::new().config_options(codex_config_options(&initial_effort)))
+    }
+
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+        let server = self.ensure_server().await?;
+        let thread_id = req.session_id.0.to_string();
+
+        let session_meta = server.sessions.lock().await.get_mut(&thread_id).map(|s| {
+            // Refresh persistent SessionContext for any future autonomous Persistent Mode wakeups.
+            s.cx = cx.clone();
+            (s.cwd.clone(), s.permission_mode, s.effort.clone())
+        });
+        let (cwd, mode, effort) = session_meta.unwrap_or_else(|| {
+            (
+                self.config.base.cwd.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+                }),
+                self.config.base.permission_mode,
+                self.config
+                    .base
+                    .effort
+                    .clone()
+                    .unwrap_or_else(|| "high".to_owned()),
+            )
+        });
+        let (approval_policy, _) = permission_mode_to_codex(mode);
+
+        let (completion_tx, completion_rx) = oneshot::channel();
+        server.active_turns.lock().await.insert(
+            thread_id.clone(),
+            ActiveTurn {
+                turn_id: None,
+                cx,
+                completion_tx: Some(completion_tx),
+            },
+        );
+
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": content_blocks_to_codex_inputs(&req.prompt),
+            "cwd": cwd.to_string_lossy(),
+            "approvalPolicy": approval_policy,
+            "effort": effort,
+        });
+        if let Some(model) = &self.config.base.model {
+            params["model"] = json!(model);
+        }
+
+        let turn_start_res = server.request("turn/start", params).await;
+        match turn_start_res {
+            Ok(resp) => {
+                if let Some(turn_id) = resp.pointer("/turn/id").and_then(Value::as_str)
+                    && let Some(active) = server.active_turns.lock().await.get_mut(&thread_id)
+                {
+                    active.turn_id = Some(turn_id.to_owned());
+                }
+            }
+            Err(err) => {
+                server.active_turns.lock().await.remove(&thread_id);
+                return Err(err);
+            }
+        }
+
+        completion_rx
+            .await
+            .map_err(|_| acp::Error::internal_error().data("codex turn completion channel closed"))?
+    }
+
+    async fn cancel(&self, notif: CancelNotification) -> acp::Result<()> {
+        let server = self.ensure_server().await?;
+        let thread_id = notif.session_id.0.to_string();
+        let turn_id = server
+            .active_turns
+            .lock()
+            .await
+            .get(&thread_id)
+            .and_then(|t| t.turn_id.clone());
+
+        if let Some(turn_id) = turn_id {
+            let _ = server
+                .request(
+                    "turn/interrupt",
+                    json!({
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                    }),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn set_session_mode(
+        &self,
+        req: SetSessionModeRequest,
+    ) -> acp::Result<SetSessionModeResponse> {
+        let server = self.ensure_server().await?;
+        let mode: PermissionMode = req
+            .mode_id
+            .0
+            .parse()
+            .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
+        let thread_id = req.session_id.0.to_string();
+        if let Some(session) = server.sessions.lock().await.get_mut(&thread_id) {
+            session.permission_mode = mode;
+            Ok(SetSessionModeResponse::new())
+        } else {
+            Err(CoreError::SessionNotFound(thread_id).into())
+        }
+    }
+
+    async fn set_config_option(
+        &self,
+        req: SetSessionConfigOptionRequest,
+        cx: SessionContext,
+    ) -> acp::Result<SetSessionConfigOptionResponse> {
+        let server = self.ensure_server().await?;
+        let thread_id = req.session_id.0.to_string();
+
+        match req.config_id.0.as_ref() {
+            "thought_level" => {
+                let Some(val) = req.value.as_value_id() else {
+                    return Err(acp::Error::invalid_params()
+                        .data("`thought_level` expects a select value id"));
+                };
+                let level = val.0.as_ref();
+                if !matches!(level, "low" | "medium" | "high" | "xhigh" | "persistent") {
+                    return Err(acp::Error::invalid_params().data(format!(
+                        "invalid Codex thought_level `{level}`; expected low|medium|high|xhigh|persistent"
+                    )));
+                }
+                let mut sessions = server.sessions.lock().await;
+                let Some(session) = sessions.get_mut(&thread_id) else {
+                    return Err(CoreError::SessionNotFound(thread_id).into());
+                };
+                session.effort = level.to_owned();
+                let options = codex_config_options(level);
+                drop(sessions);
+                let _ = cx.send_config_options(SessionId::new(thread_id), options.clone());
+                Ok(SetSessionConfigOptionResponse::new(options))
+            }
+            other => Err(acp::Error::invalid_params().data(format!(
+                "unknown Codex config option `{other}` (note: `ultracode` is Claude Code only)"
+            ))),
+        }
+    }
+
+    async fn ext_request(
+        &self,
+        method: &str,
+        params: Value,
+        cx: SessionContext,
+    ) -> acp::Result<Value> {
+        let server = self.ensure_server().await?;
+        let thread_id = params
+            .get("threadId")
+            .or_else(|| params.get("sessionId"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| acp::Error::invalid_params().data("missing `sessionId` or `threadId`"))?
+            .to_owned();
+
+        match method {
+            "_codex/goal/set" => {
+                let mut rpc_params = json!({
+                    "threadId": thread_id,
+                    "origin": params.get("origin").and_then(Value::as_str).unwrap_or("user"),
+                });
+                if let Some(obj) = params.get("objective") {
+                    rpc_params["objective"] = obj.clone();
+                }
+                if let Some(status) = params.get("status") {
+                    rpc_params["status"] = status.clone();
+                }
+                if let Some(budget) = params.get("tokenBudget") {
+                    rpc_params["tokenBudget"] = budget.clone();
+                }
+                let resp = server.request("thread/goal/set", rpc_params).await?;
+                if let Some(goal) = resp.get("goal") {
+                    let bg = codex_goal_to_background_work(goal);
+                    let _ = cx.upsert_other_background_work(
+                        SessionId::new(thread_id),
+                        CODEX_PERSISTENT_GOAL_KIND,
+                        bg,
+                    );
+                }
+                Ok(resp)
+            }
+            "_codex/goal/get" => {
+                server
+                    .request("thread/goal/get", json!({ "threadId": thread_id }))
+                    .await
+            }
+            "_codex/goal/clear" => {
+                let resp = server
+                    .request(
+                        "thread/goal/clear",
+                        json!({
+                            "threadId": thread_id,
+                            "origin": params.get("origin").and_then(Value::as_str).unwrap_or("user"),
+                        }),
+                    )
+                    .await?;
+                let _ = cx.upsert_other_background_work(
+                    SessionId::new(thread_id),
+                    CODEX_PERSISTENT_GOAL_KIND,
+                    None,
+                );
+                Ok(resp)
+            }
+            other => Err(acp::Error::method_not_found()
+                .data(format!("unsupported Codex extension method `{other}`"))),
+        }
+    }
+}
+
+/// Top-level Codex ACP agent component implementing [`ConnectTo<Client>`]
+/// for both ACP v1 and ACP v2 clients via [`DualProtocolAgent`].
+#[derive(Clone)]
+pub struct CodexAgent {
+    config: CodexConfig,
+    inner: DualProtocolAgent<CodexBackend>,
+}
+
+impl CodexAgent {
+    #[must_use]
+    pub fn new(config: CodexConfig) -> Self {
+        let inner = DualProtocolAgent::new(CodexBackend::new(config.clone()));
+        Self { config, inner }
+    }
+
+    #[must_use]
+    pub fn from_harness_config(config: HarnessConfig) -> Self {
+        Self::new(CodexConfig::from(config))
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &CodexConfig {
+        &self.config
+    }
+
+    /// Probe whether `codex` is installed locally and report its version.
+    pub async fn health(&self) -> HarnessHealth {
+        probe_harness(HarnessKind::Codex, &self.config.base).await
+    }
+}
+
+impl Default for CodexAgent {
+    fn default() -> Self {
+        Self::new(CodexConfig::default())
+    }
+}
+
+impl ConnectTo<Client> for CodexAgent {
+    async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
+        self.inner.connect_to(client).await
+    }
+}

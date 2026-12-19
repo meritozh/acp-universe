@@ -1,0 +1,601 @@
+//! Claude Code `stream-json` NDJSON protocol builders and translators.
+
+use acp_core::schema::{
+    ContentBlock, Meta, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, StopReason,
+    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
+};
+use acp_core::schema_v2 as v2;
+use acp_core::{HarnessConfig, PermissionMode, flatten_content_blocks};
+use serde_json::{Map, Value, json};
+
+/// Map normalized `PermissionMode` to Claude CLI `--permission-mode` values.
+#[must_use]
+pub const fn permission_mode_to_claude(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "manual",
+        PermissionMode::AcceptEdits => "acceptEdits",
+        PermissionMode::AutoApprove => "bypassPermissions",
+        PermissionMode::Plan => "plan",
+    }
+}
+
+/// Infer ACP `ToolKind` from a Claude Code tool name.
+#[must_use]
+pub fn infer_tool_kind(name: &str) -> ToolKind {
+    match name {
+        "Bash" | "PowerShell" | "Shell" => ToolKind::Execute,
+        "Read" | "NotebookRead" => ToolKind::Read,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => ToolKind::Edit,
+        "Grep" | "Glob" | "LS" => ToolKind::Search,
+        "WebFetch" | "WebSearch" => ToolKind::Fetch,
+        "TodoWrite" | "Agent" | "Task" => ToolKind::Think,
+        _ => ToolKind::Other,
+    }
+}
+
+/// Build CLI arguments for spawning a persistent Claude Code `stream-json` session.
+#[must_use]
+pub fn build_claude_args(
+    base: &HarnessConfig,
+    resume_session_id: Option<&str>,
+    session_uuid: Option<&str>,
+    mcp_config_json: Option<&str>,
+    bare: bool,
+    forward_subagent_text: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_owned(),
+        "--verbose".to_owned(),
+        "--input-format".to_owned(),
+        "stream-json".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--include-partial-messages".to_owned(),
+        "--permission-prompts".to_owned(),
+        "host".to_owned(),
+        "--permission-mode".to_owned(),
+        permission_mode_to_claude(base.permission_mode).to_owned(),
+    ];
+
+    if forward_subagent_text {
+        args.push("--forward-subagent-text".to_owned());
+    }
+
+    if matches!(base.permission_mode, PermissionMode::AutoApprove) {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
+    if bare {
+        args.push("--bare".to_owned());
+    }
+    if let Some(model) = &base.model {
+        args.push("--model".to_owned());
+        args.push(model.clone());
+    }
+    if let Some(effort) = &base.effort {
+        args.push("--effort".to_owned());
+        args.push(effort.clone());
+    }
+    for dir in &base.add_dirs {
+        args.push("--add-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(resume) = resume_session_id {
+        args.push("--resume".to_owned());
+        args.push(resume.to_owned());
+    } else if let Some(uuid) = session_uuid {
+        args.push("--session-id".to_owned());
+        args.push(uuid.to_owned());
+    }
+    if let Some(mcp_json) = mcp_config_json {
+        args.push("--mcp-config".to_owned());
+        args.push(mcp_json.to_owned());
+    }
+
+    args.extend(base.extra_args.iter().cloned());
+    args
+}
+
+/// Convert ACP `ContentBlock` items into a Claude `stream-json` stdin user message.
+#[must_use]
+pub fn build_user_message(blocks: &[ContentBlock]) -> Value {
+    let mut content = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text(t) => {
+                if !t.text.is_empty() {
+                    content.push(json!({
+                        "type": "text",
+                        "text": t.text,
+                    }));
+                }
+            }
+            ContentBlock::Image(img) => {
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.mime_type,
+                        "data": img.data,
+                    }
+                }));
+            }
+            other => {
+                let text = flatten_content_blocks(std::slice::from_ref(other));
+                if !text.is_empty() {
+                    content.push(json!({
+                        "type": "text",
+                        "text": text,
+                    }));
+                }
+            }
+        }
+    }
+
+    if content.is_empty() {
+        content.push(json!({
+            "type": "text",
+            "text": "",
+        }));
+    }
+
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+}
+
+/// Build a Claude `control_response` allowing a `can_use_tool` request.
+#[must_use]
+pub fn build_allow_control_response(request_id: &str, updated_input: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            }
+        }
+    })
+}
+
+/// Build a Claude `control_response` denying a `can_use_tool` request.
+#[must_use]
+pub fn build_deny_control_response(request_id: &str, message: &str, interrupt: bool) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "deny",
+                "message": message,
+                "interrupt": interrupt,
+            }
+        }
+    })
+}
+
+/// Build an outbound Claude `control_request` (e.g., `interrupt`, `set_permission_mode`).
+#[must_use]
+pub fn build_control_request(request_id: &str, request: Value) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": request,
+    })
+}
+
+/// Build an ACP `ToolCall` from a Claude `tool_use` content block.
+#[must_use]
+pub fn claude_tool_use_to_acp(block: &Value) -> Option<ToolCall> {
+    let id = block.get("id")?.as_str()?;
+    let name = block.get("name")?.as_str()?;
+    let input = block.get("input").cloned();
+    let title = format_tool_title(name, input.as_ref());
+
+    Some(
+        ToolCall::new(ToolCallId::new(id.to_owned()), title)
+            .name(name.to_owned())
+            .kind(infer_tool_kind(name))
+            .status(ToolCallStatus::InProgress)
+            .raw_input(input),
+    )
+}
+
+/// Build an ACP `ToolCallUpdate` from a Claude `tool_result` content block.
+#[must_use]
+pub fn claude_tool_result_to_acp(block: &Value) -> Option<ToolCallUpdate> {
+    let tool_use_id = block.get("tool_use_id")?.as_str()?;
+    let is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status = if is_error {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+
+    let mut fields = ToolCallUpdateFields::new()
+        .status(status)
+        .raw_output(block.clone());
+
+    if let Some(content_text) = extract_tool_result_text(block.get("content"))
+        && !content_text.is_empty()
+    {
+        fields = fields.content(vec![ToolCallContent::from(content_text)]);
+    }
+
+    Some(ToolCallUpdate::new(
+        ToolCallId::new(tool_use_id.to_owned()),
+        fields,
+    ))
+}
+
+fn extract_tool_result_text(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn format_tool_title(name: &str, input: Option<&Value>) -> String {
+    if let Some(obj) = input.and_then(Value::as_object) {
+        if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+            return format!("{name}: `{cmd}`");
+        }
+        if let Some(path) = obj
+            .get("file_path")
+            .or_else(|| obj.get("path"))
+            .and_then(Value::as_str)
+        {
+            return format!("{name}: {path}");
+        }
+        if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
+            return format!("{name}: {pattern}");
+        }
+    }
+    name.to_owned()
+}
+
+/// Build standard ACP `SessionConfigOption` list for a Claude Code session:
+/// - `thought_level` (`low` | `medium` | `high` | `xhigh` | `max`)
+/// - `ultracode` (boolean, Claude-only independent toggle for Dynamic Workflows)
+#[must_use]
+pub fn claude_config_options(effort: &str, ultracode: bool) -> Vec<SessionConfigOption> {
+    let effort_choices = vec![
+        SessionConfigSelectOption::new("low", "Low"),
+        SessionConfigSelectOption::new("medium", "Medium"),
+        SessionConfigSelectOption::new("high", "High"),
+        SessionConfigSelectOption::new("xhigh", "Extra High"),
+        SessionConfigSelectOption::new("max", "Max"),
+    ];
+    let current_effort = if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+        effort
+    } else {
+        "high"
+    };
+
+    vec![
+        SessionConfigOption::select(
+            "thought_level",
+            "Reasoning Effort",
+            current_effort.to_owned(),
+            effort_choices,
+        )
+        .category(SessionConfigOptionCategory::ThoughtLevel)
+        .description("Controls Claude Code reasoning depth and step budget".to_owned()),
+        SessionConfigOption::boolean("ultracode", "Ultracode (Dynamic Workflows)", ultracode)
+            .description(
+                "Claude-only toggle enabling Dynamic Workflows (parallel subagent orchestration) independently of effort level"
+                    .to_owned(),
+            ),
+    ]
+}
+
+/// Translated representation of a Claude Dynamic Workflow / Task progress event
+/// mapped strictly to standard ACP primitives (`ToolCallUpdate`, `Plan`, `SubagentUpdate`,
+/// and `BackgroundWork`).
+pub struct WorkflowEventTranslation {
+    pub workflow_tool_id: Option<String>,
+    pub workflow_active: bool,
+    pub tool_update: Option<ToolCallUpdate>,
+    pub plan: Option<Plan>,
+    pub subagent_updates: Vec<(String, v2::SubagentUpdate, bool)>,
+}
+
+/// Translate Claude `workflow_progress` / `task_progress` / `system:task_*` NDJSON events
+/// into standard ACP updates + lossless `_meta["anthropic/workflow"]`.
+#[must_use]
+pub fn translate_workflow_event(event: &Value) -> Option<WorkflowEventTranslation> {
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
+
+    let is_workflow_or_task = matches!(
+        event_type,
+        "workflow_progress" | "task_progress" | "task_started" | "task_notification"
+    ) || (event_type == "system"
+        && matches!(
+            subtype,
+            "task_started"
+                | "task_progress"
+                | "task_notification"
+                | "workflow_started"
+                | "workflow_progress"
+                | "workflow_completed"
+        ));
+
+    if !is_workflow_or_task {
+        return None;
+    }
+
+    let status_str = event
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or(if subtype == "workflow_completed" {
+            "completed"
+        } else {
+            "running"
+        });
+    let is_terminal = matches!(
+        status_str,
+        "completed" | "failed" | "stopped" | "cancelled" | "done" | "error"
+    );
+
+    let mut subagent_updates = Vec::new();
+    let mut plan_entries = Vec::new();
+
+    // 1. Subagent fan-out nodes (if `tasks` / `nodes` / `agents` list is present)
+    if let Some(items) = event
+        .get("tasks")
+        .or_else(|| event.get("nodes"))
+        .or_else(|| event.get("agents"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("task_id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            let node_status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let active = !matches!(
+                node_status,
+                "completed" | "failed" | "stopped" | "cancelled" | "done"
+            );
+
+            let state = if active {
+                v2::StateUpdate::Running(v2::RunningStateUpdate::new())
+            } else {
+                let stop = match node_status {
+                    "stopped" | "cancelled" => v2::StopReason::Cancelled,
+                    "failed" => v2::StopReason::Refusal,
+                    _ => v2::StopReason::EndTurn,
+                };
+                v2::StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(stop))
+            };
+
+            let sub = v2::SubagentUpdate::new(v2::SessionId::new(id.to_owned()))
+                .title(title.to_owned())
+                .capabilities(
+                    v2::SubagentSessionCapabilities::new()
+                        .cancel(v2::SessionCancelCapabilities::new()),
+                )
+                .state(state);
+            subagent_updates.push((id.to_owned(), sub, active));
+
+            let plan_status = match node_status {
+                "completed" | "done" => PlanEntryStatus::Completed,
+                "pending" | "queued" => PlanEntryStatus::Pending,
+                _ => PlanEntryStatus::InProgress,
+            };
+            plan_entries.push(PlanEntry::new(
+                title.to_owned(),
+                PlanEntryPriority::Medium,
+                plan_status,
+            ));
+        }
+    } else if let Some(task_id) = event
+        .get("task_id")
+        .or_else(|| event.get("agent_id"))
+        .and_then(Value::as_str)
+    {
+        // Single task_started / task_progress / task_notification event
+        let title = event
+            .get("description")
+            .or_else(|| event.get("summary"))
+            .or_else(|| event.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or(task_id);
+        let active = !is_terminal;
+        let state = if active {
+            v2::StateUpdate::Running(v2::RunningStateUpdate::new())
+        } else {
+            let stop = match status_str {
+                "stopped" | "cancelled" => v2::StopReason::Cancelled,
+                "failed" | "error" => v2::StopReason::Refusal,
+                _ => v2::StopReason::EndTurn,
+            };
+            v2::StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(stop))
+        };
+        let sub = v2::SubagentUpdate::new(v2::SessionId::new(task_id.to_owned()))
+            .title(title.to_owned())
+            .capabilities(
+                v2::SubagentSessionCapabilities::new()
+                    .cancel(v2::SessionCancelCapabilities::new()),
+            )
+            .state(state);
+        subagent_updates.push((task_id.to_owned(), sub, active));
+    }
+
+    // 2. Main workflow orchestrator ToolCallUpdate + lossless `_meta["anthropic/workflow"]`
+    let workflow_id = event
+        .get("workflow_id")
+        .or_else(|| event.get("tool_use_id"))
+        .or_else(|| event.get("task_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let tool_update = workflow_id.as_ref().map(|wf_id| {
+        let mut meta_map: Meta = Map::new();
+        meta_map.insert("anthropic/workflow".to_owned(), event.clone());
+        let title = event
+            .get("title")
+            .or_else(|| event.get("phase"))
+            .or_else(|| event.get("description"))
+            .and_then(Value::as_str)
+            .map(|s| format!("Workflow: {s}"))
+            .unwrap_or_else(|| "Dynamic Workflow".to_owned());
+        let tc_status = match status_str {
+            "completed" | "done" => ToolCallStatus::Completed,
+            "failed" | "error" | "stopped" | "cancelled" => ToolCallStatus::Failed,
+            _ => ToolCallStatus::InProgress,
+        };
+        ToolCallUpdate::new(
+            ToolCallId::new(wf_id.clone()),
+            ToolCallUpdateFields::new()
+                .title(title)
+                .name("dynamic_workflow".to_owned())
+                .kind(ToolKind::Think)
+                .status(tc_status)
+                .raw_output(event.clone()),
+        )
+        .meta(meta_map)
+    });
+
+    let plan = (!plan_entries.is_empty()).then(|| Plan::new(plan_entries));
+
+    Some(WorkflowEventTranslation {
+        workflow_tool_id: workflow_id,
+        workflow_active: !is_terminal,
+        tool_update,
+        plan,
+        subagent_updates,
+    })
+}
+
+/// Map Claude `result` event fields to an ACP `StopReason`.
+#[must_use]
+pub fn claude_result_stop_reason(event: &Value, was_cancelled: bool) -> StopReason {
+    if was_cancelled {
+        return StopReason::Cancelled;
+    }
+    match event.get("subtype").and_then(Value::as_str) {
+        Some("error_max_turns") => StopReason::MaxTurnRequests,
+        Some("error_max_tokens") => StopReason::MaxTokens,
+        Some("interrupted") => StopReason::Cancelled,
+        _ => match event.get("stop_reason").and_then(Value::as_str) {
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("refusal") => StopReason::Refusal,
+            _ => StopReason::EndTurn,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_core::schema::TextContent;
+
+    #[test]
+    fn builds_stream_json_cli_args() {
+        let base = HarnessConfig::new()
+            .with_model("sonnet")
+            .with_effort("high")
+            .with_permission_mode(PermissionMode::AcceptEdits);
+        let args = build_claude_args(&base, None, Some("1111-2222"), None, false, true);
+        assert!(args.contains(&"--input-format".to_owned()));
+        assert!(args.contains(&"stream-json".to_owned()));
+        assert!(args.contains(&"--include-partial-messages".to_owned()));
+        assert!(args.contains(&"--forward-subagent-text".to_owned()));
+        assert!(args.contains(&"acceptEdits".to_owned()));
+        assert!(args.contains(&"--model".to_owned()));
+        assert!(args.contains(&"sonnet".to_owned()));
+    }
+
+    #[test]
+    fn translates_dynamic_workflow_progress_to_standard_acp_primitives() {
+        let ev = json!({
+            "type": "workflow_progress",
+            "workflow_id": "wf_1",
+            "phase": "fan-out audit",
+            "status": "running",
+            "tasks": [
+                { "id": "sub_a", "title": "Audit auth", "status": "running" },
+                { "id": "sub_b", "title": "Audit db", "status": "completed" }
+            ]
+        });
+        let translated = translate_workflow_event(&ev).expect("should translate workflow event");
+        assert_eq!(translated.workflow_tool_id.as_deref(), Some("wf_1"));
+        assert!(translated.workflow_active);
+        assert_eq!(translated.subagent_updates.len(), 2);
+        assert!(translated.subagent_updates[0].2);
+        assert!(!translated.subagent_updates[1].2);
+        let plan = translated.plan.expect("expected plan");
+        assert_eq!(plan.entries.len(), 2);
+        let tc = translated.tool_update.expect("expected tool_update");
+        assert!(tc.meta.unwrap().contains_key("anthropic/workflow"));
+    }
+
+    #[test]
+    fn formats_user_message_ndjson() {
+        let msg = build_user_message(&[ContentBlock::Text(TextContent::new("hello claude"))]);
+        assert_eq!(msg["type"], "user");
+        assert_eq!(msg["message"]["role"], "user");
+        assert_eq!(msg["message"]["content"][0]["text"], "hello claude");
+    }
+
+    #[test]
+    fn translates_tool_use_and_result() {
+        let tool_use = json!({
+            "type": "tool_use",
+            "id": "toolu_123",
+            "name": "Bash",
+            "input": { "command": "ls -la" }
+        });
+        let call = claude_tool_use_to_acp(&tool_use).expect("expected tool call");
+        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.title, "Bash: `ls -la`");
+
+        let tool_result = json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_123",
+            "content": "Cargo.toml",
+            "is_error": false
+        });
+        let update = claude_tool_result_to_acp(&tool_result).expect("expected update");
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+    }
+}

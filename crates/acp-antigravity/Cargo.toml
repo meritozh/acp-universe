@@ -1,0 +1,11 @@
+[package]
+name = "acp-antigravity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ACP bridge and normalizing proxy for Google Antigravity (agy acp)"
+
+[dependencies]
+acp-core.workspace = true
+agent-client-protocol.workspace = true
+serde.workspace = true

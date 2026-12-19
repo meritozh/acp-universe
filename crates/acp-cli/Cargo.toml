@@ -1,0 +1,19 @@
+[package]
+name = "acp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified CLI for acp-universe: serve ACP over stdio, run client prompts, and check local harnesses"
+
+[[bin]]
+name = "acp-universe"
+path = "src/main.rs"
+
+[dependencies]
+acp-core.workspace = true
+acp-router.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
