@@ -338,23 +338,61 @@ async fn codex_strict_mcp_isolates_session_servers_and_checks_thread_inventory()
         "mock-codex-strict",
         r#"#!/usr/bin/env python3
 import sys, json
-features = {"apps":False, "plugins":False, "skill_mcp_dependency_install":False}
-for key in features:
-    assert sys.argv[sys.argv.index("features."+key+"=false")-1] == "-c"
+if sys.argv[1:] == ["debug","models"]:
+    print(json.dumps({"models":[{"slug":"astra","tool_mode":"code_mode_only","multi_agent_version":"v2"}]}))
+    sys.exit(0)
+flags = dict(arg.split("=",1) for arg in sys.argv if "=" in arg)
+features = {sys.argv[i+1]:False for i,arg in enumerate(sys.argv) if arg=="--disable"}
+features["unified_exec"]=json.loads(flags["features.unified_exec"])
+for key in "apps plugins skill_mcp_dependency_install shell_tool unified_exec multi_agent multi_agent_v2 code_mode code_mode_only code_mode_host image_generation view_image sleep_tool".split():
+    assert features[key] is False
+assert flags["agents.enabled"]=="false" and flags["web_search"]=='"disabled"'
+tools = {key:{"enabled":json.loads(flags["tools."+key+".enabled"])} for key in ("experimental_request_user_input","update_plan")}
+path=json.loads(flags["model_catalog_json"])
+model=json.load(open(path))["models"][0]
+assert model["tool_mode"]=="direct" and model["multi_agent_version"]=="disabled"
 for line in sys.stdin:
     req = json.loads(line)
     method, p = req["method"], req.get("params")
     if method == "initialized": continue
     result = {}
+    if method == "initialize": result={"userAgent":"codex/0.178.0 (mock)"}
     if method == "config/read":
+        assert p["includeLayers"]
         case = p["cwd"].split("/")[-1]
         name = "panel" if case == "collision" else "foreign"
-        result = {"config":{"features":dict(features), "mcp_servers":{name:{"command":"foreign"}}}}
-        if case == "plugins": result["config"]["features"]["plugins"] = True
+        config={"features":dict(features),"agents":{"enabled":False},"web_search":"disabled",
+                "model_catalog_json":path,"mcp_servers":{name:{"command":"foreign"}}}
+        result={"config":config,"layers":[{"name":{"type":"sessionFlags"},"config":{"tools":tools}}]}
+        if case in ("plugins","multi_agent","view_image","code_mode"): config["features"][case]=True
+        if case == "agents": del config["agents"]
+        if case == "catalog": del config["model_catalog_json"]
+        if case == "layer": result["layers"]=[]
+    elif method == "model/list":
+        result={"data":[{"model":"astra","multiAgentVersion":"disabled","description":model["description"] if case!="ignored" else "default"}]}
+    elif method == "experimentalFeature/list":
+        assert p["threadId"]==case
+        effective=dict(features, unified_exec=True)
+        if case == "effective": effective["multi_agent_v2"]=True
+        if case == "absent": del effective["image_generation"]
+        result={"data":[{"name":k,"enabled":v} for k,v in effective.items()],"nextCursor":None}
+    elif method == "turn/start":
+        print(json.dumps({"id":req["id"],"result":{"turn":{"id":"parent"}}}),flush=True)
+        if case=="request":
+            msg={"method":"item/fileChange/requestApproval","id":999,"params":{"threadId":"child","turnId":"other","itemId":"x"}}
+        else:
+            msg={"method":"thread/started","params":{"thread":{"id":"child"}}}
+        print(json.dumps(msg),flush=True)
+        interrupt=json.loads(sys.stdin.readline())
+        assert interrupt["method"]=="turn/interrupt"
+        assert interrupt["params"]=={"threadId":"child","turnId":"other" if case=="request" else ""}
+        open(sys.argv[0]+"."+case,"w").close()
+        print(json.dumps({"id":interrupt["id"],"result":{}}),flush=True)
+        continue
     elif method == "thread/start":
         assert p["cwd"] == "/tmp/"+case
         assert p["config"]["mcp_servers"] == {"foreign":{"enabled":False},"panel":{"command":"/mock","args":[]}}
-        result = {"thread":{"id":case}, "approvalPolicy":"on-request","approvalsReviewer":"user", "sandbox":{"type":"readOnly"}}
+        result = {"model":"astra","thread":{"id":case}, "approvalPolicy":"on-request","approvalsReviewer":"user", "sandbox":{"type":"readOnly"}}
     elif method == "mcpServerStatus/list":
         assert p["threadId"] == case
         data = [{"name":"panel","runtimeStatus":"connected","tools":{"ping":{}}},
@@ -368,14 +406,16 @@ for line in sys.stdin:
     print(json.dumps({"id":req["id"],"result":result}), flush=True)
 "#,
     );
-    let agent = CodexAgent::new(acp_router::CodexConfig {
-        base: HarnessConfig::new()
-            .with_binary(&bin)
-            .with_permission_mode(acp_core::PermissionMode::Plan),
-        strict_mcp_config: true,
-        ..Default::default()
-    });
-    let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
+    let agent = || {
+        CodexAgent::new(acp_router::CodexConfig {
+            base: HarnessConfig::new()
+                .with_binary(&bin)
+                .with_permission_mode(acp_core::PermissionMode::Plan),
+            strict_mcp_config: true,
+            ..Default::default()
+        })
+    };
+    let (client, _events) = UniverseClient::connect(agent(), ClientOptions::new())
         .await
         .unwrap();
     let servers = parse_mcp_servers(r#"{"mcpServers":{"panel":{"command":"/mock"}}}"#).unwrap();
@@ -388,6 +428,15 @@ for line in sys.stdin:
         "partial",
         "collision",
         "plugins",
+        "multi_agent",
+        "view_image",
+        "code_mode",
+        "agents",
+        "catalog",
+        "layer",
+        "ignored",
+        "effective",
+        "absent",
     ] {
         let error = client
             .new_session_with_mcp(format!("/tmp/{case}"), servers.clone())
@@ -395,16 +444,43 @@ for line in sys.stdin:
             .unwrap_err();
         let reason = match case {
             "collision" => "name collision",
-            "plugins" => "features not disabled",
+            "plugins" | "multi_agent" | "view_image" | "code_mode" | "agents" => {
+                "features not disabled"
+            }
+            "layer" | "catalog" => "direct tool configuration",
+            "ignored" => "direct model catalog",
+            "effective" => "unexpected thread feature",
+            "absent" => "incomplete thread features",
             _ => "inventory mismatch",
         };
         assert!(format!("{error:?}").contains(reason), "{case}: {error:?}");
     }
     client
-        .new_session_with_mcp("/tmp/ok", servers)
+        .new_session_with_mcp("/tmp/ok", servers.clone())
         .await
         .unwrap();
+    assert!(client.new_session("/tmp/another").await.is_err());
     client.close().await.unwrap();
+    for case in ["request", "notification"] {
+        let policy = Arc::new(PermissionProbe::default());
+        let (client, _events) = UniverseClient::connect(
+            agent(),
+            ClientOptions::new().with_permission_policy(policy.clone()),
+        )
+        .await
+        .unwrap();
+        let id = client
+            .new_session_with_mcp(format!("/tmp/{case}"), servers.clone())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let error = client.prompt_text(id.clone(), "test").await.unwrap_err();
+            assert!(format!("{error:?}").contains("foreign thread"), "{error:?}");
+        }
+        assert!(bin.with_extension(case).exists());
+        assert!(policy.0.lock().unwrap().is_empty());
+        client.close().await.unwrap();
+    }
     let _ = std::fs::remove_dir_all(bin.parent().unwrap());
 }
 

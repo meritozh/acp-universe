@@ -6,11 +6,12 @@
 //! native `thread/*`, `turn/*`, `item/*`, and approval RPCs.
 
 pub mod protocol;
+mod strict;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use acp_core::acp::{self, Client, ConnectTo};
 use acp_core::schema::{
@@ -50,8 +51,8 @@ pub struct CodexConfig {
     /// Connect to the persistent background `codex app-server daemon` via
     /// `codex app-server proxy` instead of spawning an ephemeral server process.
     pub use_daemon: bool,
-    /// Only expose MCP servers supplied by session/new. Requires a dedicated
-    /// app-server and fresh threads so no persisted tool registrations are reused.
+    /// One fresh thread, direct tools and only session-supplied MCP servers.
+    /// Requires the audited Codex 0.178.0 app-server and its model catalog.
     #[serde(default)]
     pub strict_mcp_config: bool,
     /// Optional Unix domain socket path passed to `codex app-server proxy --sock <PATH>`.
@@ -71,7 +72,7 @@ impl From<HarnessConfig> for CodexConfig {
 }
 
 enum PendingRequest {
-    Reply(oneshot::Sender<acp::Result<Value>>),
+    Reply(oneshot::Sender<acp::Result<Value>>, bool),
     StartTurn(String),
 }
 
@@ -119,9 +120,10 @@ struct CodexSessionState {
     cx: SessionContext,
 }
 
-const STRICT_FEATURES: [&str; 3] = ["apps", "plugins", "skill_mcp_dependency_install"];
-
 struct AppServerHandle {
+    catalog: Option<tempfile::NamedTempFile>,
+    new_session_lock: Mutex<()>,
+    violated: Arc<AtomicBool>,
     process: Arc<JsonLinesProcess>,
     _dispatcher: JoinSet<()>,
     next_id: AtomicI64,
@@ -147,15 +149,18 @@ impl AppServerHandle {
         }
         args.extend(config.base.extra_args.iter().cloned());
 
-        if config.strict_mcp_config {
+        let catalog = if config.strict_mcp_config {
             if config.use_daemon {
                 return Err(acp::Error::invalid_params()
                     .data("strict MCP requires a dedicated Codex app-server"));
             }
-            for key in STRICT_FEATURES {
-                args.extend(["-c".to_owned(), format!("features.{key}=false")]);
-            }
-        }
+            Some(strict::configure(&binary, &config.base, &mut args).await?)
+        } else {
+            None
+        };
+        let strict = catalog.is_some();
+        let violated = Arc::new(AtomicBool::new(false));
+        let violation = violated.clone();
 
         let (process, mut stdout_rx) =
             JsonLinesProcess::spawn(&binary, &args, config.base.cwd.as_deref(), &config.base.env)
@@ -179,6 +184,7 @@ impl AppServerHandle {
         let mut dispatcher = JoinSet::new();
         dispatcher.spawn(async move {
             let mut permissions = JoinSet::new();
+            let mut owner: Option<String> = None;
             while let Some(line) = stdout_rx.recv().await {
                 let msg: IncomingRpcMessage = match serde_json::from_str(&line) {
                     Ok(m) => m,
@@ -188,6 +194,30 @@ impl AppServerHandle {
                     }
                 };
 
+                if strict
+                    && msg.method.is_some()
+                    && let Some(params) = &msg.params
+                    && let Some(other) = strict::foreign_thread(params, owner.as_deref())
+                {
+                    violation.store(true, Ordering::Release);
+                    permissions.abort_all();
+                    strict::interrupt(&disp_process, &mut stdout_rx, other, params).await;
+                    // A violation between prompts has no request to fail. Notify
+                    // the ACP session even when the foreground turn is idle.
+                    for (id, session) in disp_sessions.lock().await.iter() {
+                        use acp_core::schema::{SessionInfoUpdate, SessionUpdate};
+                        let mut meta = Meta::new();
+                        meta.insert(
+                            "acpUniverse".into(),
+                            json!({"postureViolation":strict::FOREIGN}),
+                        );
+                        let _ = session.cx.send_update(
+                            SessionId::new(id.clone()),
+                            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
+                        );
+                    }
+                    break;
+                }
                 match (msg.id, msg.method) {
                     // Response to one of our outgoing JSON-RPC requests
                     (Some(id), None) => {
@@ -203,7 +233,14 @@ impl AppServerHandle {
                             // Bind the ID in wire order. A completion or approval can
                             // already be queued behind this reply.
                             match (pending, outcome) {
-                                (PendingRequest::Reply(tx), result) => {
+                                (PendingRequest::Reply(tx, starts_thread), result) => {
+                                    if strict && starts_thread {
+                                        owner = result
+                                            .as_ref()
+                                            .ok()
+                                            .and_then(|v| v["thread"]["id"].as_str())
+                                            .map(str::to_owned);
+                                    }
                                     let _ = tx.send(result);
                                 }
                                 (PendingRequest::StartTurn(thread), Ok(result)) => {
@@ -270,9 +307,13 @@ impl AppServerHandle {
             }
 
             // Subprocess exited: fail any in-flight requests and turns cleanly.
-            let err_msg = "codex app-server disconnected";
+            let err_msg = if violation.load(Ordering::Acquire) {
+                strict::FOREIGN
+            } else {
+                "codex app-server disconnected"
+            };
             for (_, pending) in disp_pending.lock().await.drain() {
-                if let PendingRequest::Reply(tx) = pending {
+                if let PendingRequest::Reply(tx, _) = pending {
                     let _ = tx.send(Err(acp::Error::internal_error().data(err_msg)));
                 }
             }
@@ -281,9 +322,15 @@ impl AppServerHandle {
                     .completion_tx
                     .send(Err(acp::Error::internal_error().data(err_msg)));
             }
+            if violation.load(Ordering::Acquire) {
+                disp_process.shutdown().await;
+            }
         });
 
         let handle = Arc::new(Self {
+            catalog,
+            violated,
+            new_session_lock: Mutex::new(()),
             process,
             _dispatcher: dispatcher,
             next_id: AtomicI64::new(1),
@@ -293,7 +340,7 @@ impl AppServerHandle {
         });
 
         // Perform Codex app-server `initialize` + `initialized` handshake.
-        handle
+        let init = handle
             .request(
                 "initialize",
                 json!({
@@ -308,6 +355,17 @@ impl AppServerHandle {
                 }),
             )
             .await?;
+        if strict
+            && !init["userAgent"]
+                .as_str()
+                .and_then(|ua| ua.split(" (").next())
+                .is_some_and(|agent| agent.ends_with("/0.178.0"))
+        {
+            return Err(CoreError::Protocol(
+                "Codex tool posture requires verified CLI 0.178.0".into(),
+            )
+            .into());
+        }
         debug!("codex app-server initialized");
 
         handle.notify("initialized", json!({}))?;
@@ -318,17 +376,16 @@ impl AppServerHandle {
     // inherited entries by name in the same layer that supplies session MCP.
     async fn isolate_mcp(&self, params: &mut Value) -> acp::Result<HashSet<String>> {
         let reply = self
-            .request("config/read", json!({"cwd": params["cwd"]}))
+            .request(
+                "config/read",
+                json!({"cwd": params["cwd"],"includeLayers":true}),
+            )
             .await?;
         let config = &reply["config"];
-        if !STRICT_FEATURES
-            .iter()
-            .all(|key| config["features"][key] == false)
-        {
-            return Err(
-                CoreError::Protocol("codex strict MCP features not disabled".into()).into(),
-            );
-        }
+        strict::check_config(
+            &reply,
+            self.catalog.as_ref().expect("strict catalog").path(),
+        )?;
         let inherited = config["mcp_servers"]
             .as_object()
             .ok_or_else(|| CoreError::Protocol("codex missing MCP configuration".into()))?;
@@ -380,8 +437,12 @@ impl AppServerHandle {
 
     async fn request(&self, method: &str, params: Value) -> acp::Result<Value> {
         let (tx, rx) = oneshot::channel();
-        self.send_request(method, params, PendingRequest::Reply(tx))
-            .await?;
+        self.send_request(
+            method,
+            params,
+            PendingRequest::Reply(tx, method == "thread/start"),
+        )
+        .await?;
         rx.await
             .map_err(|_| acp::Error::internal_error().data("codex request channel closed"))?
     }
@@ -393,7 +454,13 @@ impl AppServerHandle {
         pending: PendingRequest,
     ) -> acp::Result<i64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.pending_requests.lock().await.insert(id, pending);
+        {
+            let mut requests = self.pending_requests.lock().await;
+            if self.violated.load(Ordering::Acquire) {
+                return Err(acp::Error::internal_error().data(strict::FOREIGN));
+            }
+            requests.insert(id, pending);
+        }
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -432,11 +499,7 @@ async fn resolve_session_cx(
     {
         return Some(cx);
     }
-    sessions
-        .lock()
-        .await
-        .get(thread_id)
-        .map(|s| s.cx.clone())
+    sessions.lock().await.get(thread_id).map(|s| s.cx.clone())
 }
 
 async fn handle_server_notification(
@@ -961,6 +1024,17 @@ impl AgentBackend for CodexBackend {
         cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
         let server = self.ensure_server().await?;
+        let _guard = if self.config.strict_mcp_config {
+            let guard = server.new_session_lock.lock().await;
+            if !server.sessions.lock().await.is_empty() {
+                return Err(
+                    acp::Error::invalid_params().data("strict Codex allows only one session")
+                );
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let mut params = thread_start_params(&self.config.base, &req);
         let allowed = if self.config.strict_mcp_config {
             Some(server.isolate_mcp(&mut params).await?)
@@ -977,6 +1051,7 @@ impl AgentBackend for CodexBackend {
 
         if let Some(allowed) = allowed {
             server.verify_mcp(&thread_id, allowed).await?;
+            server.verify_tools(&thread_id, &resp["model"]).await?;
         }
 
         let initial_effort = self
@@ -986,7 +1061,11 @@ impl AgentBackend for CodexBackend {
             .clone()
             .unwrap_or_else(|| "high".to_owned());
 
-        server.sessions.lock().await.insert(
+        let mut sessions = server.sessions.lock().await;
+        if server.violated.load(Ordering::Acquire) {
+            return Err(acp::Error::internal_error().data(strict::FOREIGN));
+        }
+        sessions.insert(
             thread_id.clone(),
             CodexSessionState {
                 cwd: req.cwd,
