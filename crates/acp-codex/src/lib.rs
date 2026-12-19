@@ -7,7 +7,7 @@
 
 pub mod protocol;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -50,6 +50,10 @@ pub struct CodexConfig {
     /// Connect to the persistent background `codex app-server daemon` via
     /// `codex app-server proxy` instead of spawning an ephemeral server process.
     pub use_daemon: bool,
+    /// Only expose MCP servers supplied by session/new. Requires a dedicated
+    /// app-server and fresh threads so no persisted tool registrations are reused.
+    #[serde(default)]
+    pub strict_mcp_config: bool,
     /// Optional Unix domain socket path passed to `codex app-server proxy --sock <PATH>`.
     pub daemon_socket: Option<PathBuf>,
 }
@@ -60,6 +64,7 @@ impl From<HarnessConfig> for CodexConfig {
             base,
             enable_features: Vec::new(),
             use_daemon: false,
+            strict_mcp_config: false,
             daemon_socket: None,
         }
     }
@@ -114,6 +119,8 @@ struct CodexSessionState {
     cx: SessionContext,
 }
 
+const STRICT_FEATURES: [&str; 3] = ["apps", "plugins", "skill_mcp_dependency_install"];
+
 struct AppServerHandle {
     process: Arc<JsonLinesProcess>,
     _dispatcher: JoinSet<()>,
@@ -139,6 +146,16 @@ impl AppServerHandle {
             args.push(feat.clone());
         }
         args.extend(config.base.extra_args.iter().cloned());
+
+        if config.strict_mcp_config {
+            if config.use_daemon {
+                return Err(acp::Error::invalid_params()
+                    .data("strict MCP requires a dedicated Codex app-server"));
+            }
+            for key in STRICT_FEATURES {
+                args.extend(["-c".to_owned(), format!("features.{key}=false")]);
+            }
+        }
 
         let (process, mut stdout_rx) =
             JsonLinesProcess::spawn(&binary, &args, config.base.cwd.as_deref(), &config.base.env)
@@ -295,6 +312,70 @@ impl AppServerHandle {
 
         handle.notify("initialized", json!({}))?;
         Ok(handle)
+    }
+
+    // Codex recursively merges even an empty mcp_servers table. Disable
+    // inherited entries by name in the same layer that supplies session MCP.
+    async fn isolate_mcp(&self, params: &mut Value) -> acp::Result<HashSet<String>> {
+        let reply = self
+            .request("config/read", json!({"cwd": params["cwd"]}))
+            .await?;
+        let config = &reply["config"];
+        if !STRICT_FEATURES
+            .iter()
+            .all(|key| config["features"][key] == false)
+        {
+            return Err(
+                CoreError::Protocol("codex strict MCP features not disabled".into()).into(),
+            );
+        }
+        let inherited = config["mcp_servers"]
+            .as_object()
+            .ok_or_else(|| CoreError::Protocol("codex missing MCP configuration".into()))?;
+        let allowed: HashSet<_> = params["config"]["mcp_servers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|servers| servers.keys().cloned())
+            .collect();
+        for name in inherited.keys() {
+            // A same-name merge could retain foreign command arguments or env.
+            if allowed.contains(name) {
+                return Err(
+                    CoreError::Protocol("codex inherited MCP name collision".into()).into(),
+                );
+            }
+            params["config"]["mcp_servers"][name] = json!({"enabled": false});
+        }
+        Ok(allowed)
+    }
+
+    async fn verify_mcp(&self, thread: &str, mut allowed: HashSet<String>) -> acp::Result<()> {
+        let reply = self
+            .request(
+                "mcpServerStatus/list",
+                json!({
+                    "threadId": thread, "detail": "toolsAndAuthOnly",
+                }),
+            )
+            .await?;
+        let invalid = || CoreError::Protocol("codex strict MCP inventory mismatch".into());
+        let servers = reply["data"].as_array().ok_or_else(invalid)?;
+        for server in servers {
+            let name = server["name"].as_str().ok_or_else(invalid)?;
+            let tools = server["tools"].as_object().ok_or_else(invalid)?;
+            if server["runtimeStatus"] == "disabled" {
+                if !tools.is_empty() {
+                    return Err(invalid().into());
+                }
+            } else if !allowed.remove(name) || !server["pluginId"].is_null() {
+                return Err(invalid().into());
+            }
+        }
+        // An incomplete inventory cannot establish isolation.
+        if !allowed.is_empty() || reply.get("nextCursor") != Some(&Value::Null) {
+            return Err(invalid().into());
+        }
+        Ok(())
     }
 
     async fn request(&self, method: &str, params: Value) -> acp::Result<Value> {
@@ -840,7 +921,7 @@ impl AgentBackend for CodexBackend {
 
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities::new()
-            .load_session(true)
+            .load_session(!self.config.strict_mcp_config)
             .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
             .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
     }
@@ -875,7 +956,12 @@ impl AgentBackend for CodexBackend {
         cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
         let server = self.ensure_server().await?;
-        let params = thread_start_params(&self.config.base, &req);
+        let mut params = thread_start_params(&self.config.base, &req);
+        let allowed = if self.config.strict_mcp_config {
+            Some(server.isolate_mcp(&mut params).await?)
+        } else {
+            None
+        };
         let resp = server.request("thread/start", params).await?;
         validate_thread_permissions(&resp, self.config.base.permission_mode)?;
         let thread_id = resp
@@ -883,6 +969,10 @@ impl AgentBackend for CodexBackend {
             .and_then(Value::as_str)
             .ok_or_else(|| CoreError::Protocol("codex thread/start missing thread.id".into()))?
             .to_owned();
+
+        if let Some(allowed) = allowed {
+            server.verify_mcp(&thread_id, allowed).await?;
+        }
 
         let initial_effort = self
             .config
@@ -910,6 +1000,11 @@ impl AgentBackend for CodexBackend {
         req: LoadSessionRequest,
         cx: SessionContext,
     ) -> acp::Result<LoadSessionResponse> {
+        if self.config.strict_mcp_config {
+            return Err(
+                acp::Error::invalid_params().data("strict MCP requires a fresh Codex thread")
+            );
+        }
         let server = self.ensure_server().await?;
         let thread_id = req.session_id.0.to_string();
         let (approval_policy, sandbox) = permission_mode_to_codex(self.config.base.permission_mode);
@@ -956,6 +1051,9 @@ impl AgentBackend for CodexBackend {
             s.cx = cx.clone();
             (s.cwd.clone(), s.permission_mode, s.effort.clone())
         });
+        if self.config.strict_mcp_config && session_meta.is_none() {
+            return Err(CoreError::SessionNotFound(thread_id).into());
+        }
         let (cwd, mode, effort) = session_meta.unwrap_or_else(|| {
             (
                 self.config.base.cwd.clone().unwrap_or_else(|| {

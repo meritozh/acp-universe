@@ -332,6 +332,82 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_strict_mcp_isolates_session_servers_and_checks_thread_inventory() {
+    let bin = write_executable_script(
+        "mock-codex-strict",
+        r#"#!/usr/bin/env python3
+import sys, json
+features = {"apps":False, "plugins":False, "skill_mcp_dependency_install":False}
+for key in features:
+    assert sys.argv[sys.argv.index("features."+key+"=false")-1] == "-c"
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req.get("params")
+    if method == "initialized": continue
+    result = {}
+    if method == "config/read":
+        case = p["cwd"].split("/")[-1]
+        name = "panel" if case == "collision" else "foreign"
+        result = {"config":{"features":dict(features), "mcp_servers":{name:{"command":"foreign"}}}}
+        if case == "plugins": result["config"]["features"]["plugins"] = True
+    elif method == "thread/start":
+        assert p["cwd"] == "/tmp/"+case
+        assert p["config"]["mcp_servers"] == {"foreign":{"enabled":False},"panel":{"command":"/mock","args":[]}}
+        result = {"thread":{"id":case}, "approvalPolicy":"on-request", "sandbox":{"type":"readOnly"}}
+    elif method == "mcpServerStatus/list":
+        assert p["threadId"] == case
+        data = [{"name":"panel","runtimeStatus":"connected","tools":{"ping":{}}},
+                {"name":"foreign","runtimeStatus":"disabled","tools":{}}]
+        if case == "extra": data.append({"name":"other","runtimeStatus":"connected","tools":{"js":{}}})
+        if case == "active": data[1]["runtimeStatus"] = "notStarted"
+        if case == "tools": data[1]["tools"] = {"js":{}}
+        if case == "missing": data.pop(0)
+        if case == "plugin": data[0]["pluginId"] = "fake"
+        result = {"data":data, "nextCursor":"more" if case == "partial" else None}
+    print(json.dumps({"id":req["id"],"result":result}), flush=True)
+"#,
+    );
+    let agent = CodexAgent::new(acp_router::CodexConfig {
+        base: HarnessConfig::new()
+            .with_binary(&bin)
+            .with_permission_mode(acp_core::PermissionMode::Plan),
+        strict_mcp_config: true,
+        ..Default::default()
+    });
+    let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    let servers = parse_mcp_servers(r#"{"mcpServers":{"panel":{"command":"/mock"}}}"#).unwrap();
+    for case in [
+        "extra",
+        "active",
+        "tools",
+        "missing",
+        "plugin",
+        "partial",
+        "collision",
+        "plugins",
+    ] {
+        let error = client
+            .new_session_with_mcp(format!("/tmp/{case}"), servers.clone())
+            .await
+            .unwrap_err();
+        let reason = match case {
+            "collision" => "name collision",
+            "plugins" => "features not disabled",
+            _ => "inventory mismatch",
+        };
+        assert!(format!("{error:?}").contains(reason), "{case}: {error:?}");
+    }
+    client
+        .new_session_with_mcp("/tmp/ok", servers)
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
 async fn codex_mcp_approval_is_turn_scoped_and_once_only() {
     let bin = write_executable_script(
         "mock-codex-elicitation",
