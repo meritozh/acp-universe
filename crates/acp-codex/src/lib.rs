@@ -16,7 +16,7 @@ use acp_core::acp::{self, Client, ConnectTo};
 use acp_core::schema::{
     AgentCapabilities, CancelNotification, Implementation, InitializeRequest, InitializeResponse,
     LoadSessionRequest, LoadSessionResponse, McpCapabilities, Meta, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    NewSessionResponse, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
     RequestPermissionRequest, SessionId, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -398,6 +398,74 @@ async fn handle_server_notification(
     }
 }
 
+// Only Codex's empty MCP tool approval form can be answered with a permission
+// decision. Ordinary MCP elicitations require input that ACP cannot supply.
+async fn mcp_approval(
+    id: &Value,
+    params: &Value,
+    active_turns: &Mutex<HashMap<String, ActiveTurn>>,
+    sessions: &Mutex<HashMap<String, CodexSessionState>>,
+) -> Option<Value> {
+    let schema = &params["requestedSchema"];
+    if params["mode"] != "form"
+        || schema["type"] != "object"
+        || !schema["properties"].as_object()?.is_empty()
+        || params["_meta"]["codex_approval_kind"] != "mcp_tool_call"
+    {
+        return None;
+    }
+    let thread = params["threadId"].as_str()?;
+    let server = params["serverName"].as_str()?;
+    let tool = params["_meta"]["tool_name"].as_str()?;
+    let message = params["message"].as_str()?;
+    if !sessions.lock().await.contains_key(thread) {
+        return None;
+    }
+    let cx = {
+        let turns = active_turns.lock().await;
+        let active = turns.get(thread)?;
+        if !params["turnId"].is_null() && active.turn_id.as_deref()? != params["turnId"].as_str()? {
+            return None;
+        }
+        active.cx.clone()
+    };
+
+    let meta = Meta::from_iter([(
+        "acpUniverse".to_owned(),
+        json!({
+            "mcpServer": {"name": server, "source": "codex_mcp_elicitation"},
+            "codexApprovalKind": "mcp_tool_call",
+            "toolName": tool,
+        }),
+    )]);
+    let tool_call = ToolCallUpdate::new(
+        ToolCallId::new(format!("codex-elicitation-{id}")),
+        ToolCallUpdateFields::new()
+            .title(message.to_owned())
+            .kind(ToolKind::Other)
+            .raw_input(params.clone()),
+    )
+    .meta(meta);
+    let mut options = standard_permission_options();
+    options.retain(|opt| {
+        matches!(
+            opt.kind,
+            PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce
+        )
+    });
+    let req = RequestPermissionRequest::new(
+        SessionId::new(thread.to_owned()),
+        tool_call,
+        options.clone(),
+    );
+    let response = cx.request_permission(req).await.ok()?;
+    match interpret_permission_response(&response, &options) {
+        PermissionDecision::AllowOnce => Some(json!({"action": "accept", "content": {}})),
+        PermissionDecision::RejectOnce => Some(json!({"action": "decline"})),
+        _ => None,
+    }
+}
+
 async fn handle_server_request(
     req_id: Value,
     method: &str,
@@ -414,6 +482,9 @@ async fn handle_server_request(
     let cx = resolve_session_cx(thread_id, active_turns, sessions).await;
 
     let result = match method {
+        "mcpServer/elicitation/request" => mcp_approval(&req_id, params, active_turns, sessions)
+            .await
+            .unwrap_or_else(|| json!({"action": "cancel"})),
         "item/commandExecution/requestApproval" => {
             let item_id = params
                 .get("itemId")
@@ -559,6 +630,54 @@ async fn ask_client_permission(
     }
 }
 
+fn thread_start_params(base: &HarnessConfig, req: &NewSessionRequest) -> Value {
+    let (approval_policy, sandbox) = permission_mode_to_codex(base.permission_mode);
+    let mut params = json!({
+        "cwd": req.cwd.to_string_lossy(),
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox,
+        "serviceName": "acp-universe",
+    });
+    if base.permission_mode != PermissionMode::AutoApprove {
+        params["approvalsReviewer"] = json!("user");
+    }
+    if let Some(model) = &base.model {
+        params["model"] = json!(model);
+    }
+    if let Some(Value::Object(servers)) = mcp_servers_to_codex_config(&req.mcp_servers) {
+        merge_mcp_servers(&mut params, servers);
+    }
+    params
+}
+
+fn merge_mcp_servers(params: &mut Value, servers: Map<String, Value>) {
+    for (name, config) in servers {
+        params["config"]["mcp_servers"][name] = config;
+    }
+}
+
+fn validate_thread_permissions(reply: &Value, mode: PermissionMode) -> Result<(), CoreError> {
+    let (policy, sandbox) = permission_mode_to_codex(mode);
+    if reply["approvalPolicy"] != policy {
+        return Err(CoreError::Protocol(format!(
+            "codex thread/start approvalPolicy mismatch: expected {policy}"
+        )));
+    }
+    // thread/start takes a SandboxMode string and returns a tagged SandboxPolicy.
+    let expected_type = match sandbox {
+        "read-only" => "readOnly",
+        "workspace-write" => "workspaceWrite",
+        "danger-full-access" => "dangerFullAccess",
+        _ => return Err(CoreError::Protocol("unknown Codex sandbox mode".into())),
+    };
+    if reply["sandbox"]["type"] != expected_type {
+        return Err(CoreError::Protocol(format!(
+            "codex thread/start sandbox mismatch: expected {sandbox}"
+        )));
+    }
+    Ok(())
+}
+
 /// Pure Rust [`AgentBackend`] driving `codex app-server`.
 pub struct CodexBackend {
     config: CodexConfig,
@@ -635,22 +754,9 @@ impl AgentBackend for CodexBackend {
         cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
         let server = self.ensure_server().await?;
-        let (approval_policy, sandbox) = permission_mode_to_codex(self.config.base.permission_mode);
-
-        let mut params = json!({
-            "cwd": req.cwd.to_string_lossy(),
-            "approvalPolicy": approval_policy,
-            "sandbox": sandbox,
-            "serviceName": "acp-universe",
-        });
-        if let Some(model) = &self.config.base.model {
-            params["model"] = json!(model);
-        }
-        if let Some(mcp_cfg) = mcp_servers_to_codex_config(&req.mcp_servers) {
-            params["config"] = json!({ "mcp_servers": mcp_cfg });
-        }
-
+        let params = thread_start_params(&self.config.base, &req);
         let resp = server.request("thread/start", params).await?;
+        validate_thread_permissions(&resp, self.config.base.permission_mode)?;
         let thread_id = resp
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -974,5 +1080,59 @@ impl Default for CodexAgent {
 impl ConnectTo<Client> for CodexAgent {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
         self.inner.connect_to(client).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_core::schema::{EnvVariable, McpServer, McpServerStdio};
+
+    #[test]
+    fn thread_start_requests_user_review_except_for_auto_approve() {
+        let req = NewSessionRequest::new(PathBuf::from("/tmp"));
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+        ] {
+            let params =
+                thread_start_params(&HarnessConfig::new().with_permission_mode(mode), &req);
+            assert_eq!(params["approvalsReviewer"], "user");
+            assert_eq!(params["approvalPolicy"], "on-request");
+            if mode == PermissionMode::Plan {
+                assert_eq!(params["sandbox"], "read-only");
+            }
+        }
+        let base = HarnessConfig::new().with_permission_mode(PermissionMode::AutoApprove);
+        assert!(
+            thread_start_params(&base, &req)
+                .get("approvalsReviewer")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn thread_start_merges_mcp_servers_and_preserves_stdio_env() {
+        let mut params =
+            json!({"config":{"other":true,"mcp_servers":{"existing":{"command":"test"}}}});
+        let server = McpServerStdio::new("kyanbasu_panel", "/mock").env(vec![
+            EnvVariable::new("KYANBASU_AGENT_SOCKET", "/private/agent.sock"),
+            EnvVariable::new("KYANBASU_NO_LAUNCH", "1"),
+        ]);
+        let req = NewSessionRequest::new(PathBuf::from("/tmp"))
+            .mcp_servers(vec![McpServer::Stdio(server)]);
+        let start = thread_start_params(&HarnessConfig::new(), &req);
+        let servers = start["config"]["mcp_servers"].as_object().unwrap().clone();
+        merge_mcp_servers(&mut params, servers);
+        let config = &params["config"];
+        assert_eq!(config["other"], true);
+        assert_eq!(config["mcp_servers"]["existing"]["command"], "test");
+        assert_eq!(
+            config["mcp_servers"]["kyanbasu_panel"]["env"],
+            json!({
+                "KYANBASU_AGENT_SOCKET": "/private/agent.sock", "KYANBASU_NO_LAUNCH": "1"
+            })
+        );
     }
 }

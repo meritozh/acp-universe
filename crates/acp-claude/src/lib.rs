@@ -442,6 +442,15 @@ async fn handle_control_request(
 
     let decision = if let Some(cx) = cx {
         let options = standard_permission_options();
+        // Only the CLI's structured server identity is provenance. Tool input is untrusted.
+        let meta = req.get("mcp_server").and_then(|server| {
+            let name = server["name"].as_str()?;
+            let source = server["source"].as_str()?;
+            Some(Meta::from_iter([(
+                "acpUniverse".to_owned(),
+                json!({"mcpServer": {"name": name, "source": source}}),
+            )]))
+        });
         let acp_req = RequestPermissionRequest::new(
             SessionId::new(session_id.to_owned()),
             ToolCallUpdate::new(
@@ -451,7 +460,8 @@ async fn handle_control_request(
                     .name(tool_name.to_owned())
                     .kind(infer_tool_kind(tool_name))
                     .raw_input(tool_input.clone()),
-            ),
+            )
+            .meta(meta),
             options.clone(),
         );
         match cx.request_permission(acp_req).await {

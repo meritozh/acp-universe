@@ -53,12 +53,18 @@ pub fn build_claude_args(
         "--output-format".to_owned(),
         "stream-json".to_owned(),
         "--include-partial-messages".to_owned(),
-        "--permission-prompts".to_owned(),
-        "host".to_owned(),
         "--permission-mode".to_owned(),
         permission_mode_to_claude(base.permission_mode).to_owned(),
     ];
 
+    if base.permission_mode != PermissionMode::AutoApprove {
+        args.extend([
+            "--permission-prompts".to_owned(),
+            "host".to_owned(),
+            "--permission-prompt-tool".to_owned(),
+            "stdio".to_owned(),
+        ]);
+    }
     if forward_subagent_text {
         args.push("--forward-subagent-text".to_owned());
     }
@@ -543,6 +549,30 @@ mod tests {
         assert!(args.contains(&"acceptEdits".to_owned()));
         assert!(args.contains(&"--model".to_owned()));
         assert!(args.contains(&"sonnet".to_owned()));
+
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+        ] {
+            let base = HarnessConfig::new().with_permission_mode(mode);
+            let args = build_claude_args(&base, None, None, None, false, false);
+            for (flag, value) in [
+                ("--permission-prompts", "host"),
+                ("--permission-prompt-tool", "stdio"),
+            ] {
+                assert_eq!(args.iter().filter(|arg| *arg == flag).count(), 1);
+                assert!(args.windows(2).any(|pair| pair == [flag, value]));
+            }
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions")
+            );
+        }
+        let base = HarnessConfig::new().with_permission_mode(PermissionMode::AutoApprove);
+        let args = build_claude_args(&base, None, None, None, false, false);
+        assert!(!args.iter().any(|arg| arg == "--permission-prompt-tool"));
     }
 
     #[test]

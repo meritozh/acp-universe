@@ -210,6 +210,240 @@ fn write_executable_script(name: &str, body: &str) -> PathBuf {
     path
 }
 
+#[derive(Default)]
+struct PermissionProbe(std::sync::Mutex<Vec<serde_json::Value>>);
+
+#[async_trait]
+impl acp_core::PermissionPolicy for PermissionProbe {
+    async fn decide(
+        &self,
+        request: &RequestPermissionRequest,
+    ) -> acp_core::schema::RequestPermissionResponse {
+        use acp_core::schema::PermissionOptionKind::*;
+        let mut seen = self.0.lock().unwrap();
+        seen.push(serde_json::json!(request));
+        match seen.len() {
+            1 => acp_core::select_by_kind(request, &[AllowOnce]),
+            2 => acp_core::select_by_kind(request, &[RejectOnce]),
+            _ => acp_core::select_by_kind(request, &[]),
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_stream_routes_permissions_and_only_trusts_structured_server() {
+    let bin = write_executable_script(
+        "mock-claude-permissions",
+        r#"#!/usr/bin/env python3
+import sys, json
+for flag, value in [("--permission-prompts", "host"), ("--permission-prompt-tool", "stdio"), ("--permission-mode", "manual")]:
+    assert sys.argv.count(flag) == 1 and sys.argv[sys.argv.index(flag)+1] == value
+assert "--dangerously-skip-permissions" not in sys.argv
+assert json.loads(sys.stdin.readline())["type"] == "user"
+server = {"name": "kyanbasu_panel", "source": "dynamic"}
+ping = {"subtype":"can_use_tool", "tool_name":"mcp__kyanbasu_panel__ping", "input":{"tag":"test"}}
+for i, req in enumerate([
+    dict(ping, mcp_server=server),
+    dict(ping, mcp_server=dict(server, name="foreign")),
+    ping,
+    {"subtype":"can_use_tool", "tool_name":"Bash", "input":{"mcpServer":server,"_meta":{"acpUniverse":{"mcpServer":server}}}},
+]):
+    print(json.dumps({"type":"control_request","request_id":str(i),"request":req}), flush=True)
+    reply = json.loads(sys.stdin.readline())["response"]
+    assert reply["request_id"] == str(i)
+    decision = reply["response"]
+    if i == 0:
+        assert decision == {"behavior":"allow", "updatedInput":{"tag":"test"}}
+    else:
+        assert decision["behavior"] == "deny" and decision["interrupt"] == (i >= 2)
+print(json.dumps({"type":"result","subtype":"success","is_error":False,"stop_reason":"end_turn"}), flush=True)
+"#,
+    );
+    let policy = Arc::new(PermissionProbe::default());
+    let agent = ClaudeAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+    let result = one_shot_prompt(
+        agent,
+        "/tmp",
+        "ping",
+        ClientOptions::new().with_permission_policy(policy.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.stop_reason, StopReason::EndTurn);
+    let seen = policy.0.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for (request, name) in seen.iter().zip(["kyanbasu_panel", "foreign"]) {
+        assert_eq!(
+            request["toolCall"]["_meta"],
+            serde_json::json!({
+                "acpUniverse":{"mcpServer":{"name":name,"source":"dynamic"}}
+            })
+        );
+    }
+    assert_eq!(seen[2]["toolCall"]["name"], "mcp__kyanbasu_panel__ping");
+    assert_eq!(seen[3]["toolCall"]["name"], "Bash");
+    for request in &seen[2..] {
+        assert!(request["toolCall"].get("_meta").is_none());
+    }
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn codex_new_session_rejects_conflicting_or_missing_permissions() {
+    let bin = write_executable_script(
+        "mock-codex-policy",
+        r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "initialized": continue
+    result = {}
+    if req["method"] == "thread/start":
+        result = {"thread":{"id":"T"}, "approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}
+        field = req["params"]["cwd"].split("/")[-1]
+        if field == "approvalPolicy": result[field] = "never"
+        elif field == "sandbox": result[field] = {"type":"workspaceWrite"}
+        else: del result[field.removeprefix("missing-")]
+    print(json.dumps({"id":req["id"],"result":result}), flush=True)
+"#,
+    );
+    let agent = CodexAgent::from_harness_config(
+        HarnessConfig::new()
+            .with_binary(&bin)
+            .with_permission_mode(acp_core::PermissionMode::Plan),
+    );
+    let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    for field in ["approvalPolicy", "sandbox"] {
+        for prefix in ["", "missing-"] {
+            let error = client
+                .new_session(format!("/tmp/{prefix}{field}"))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:?}").contains(&format!("{field} mismatch")),
+                "{error:?}"
+            );
+        }
+    }
+    client.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn codex_mcp_approval_is_turn_scoped_and_once_only() {
+    let bin = write_executable_script(
+        "mock-codex-elicitation",
+        r#"#!/usr/bin/env python3
+import sys, json, subprocess
+if "--mcp" in sys.argv:
+    call = json.loads(sys.stdin.readline())
+    assert call["method"] == "tools/call"
+    assert call["params"] == {"name":"ping","arguments":{"tag":"test"}}
+    print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":{"content":[{"type":"text","text":"pong"}]}}))
+    sys.exit(0)
+
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+def elicit(id, params, expected):
+    send(id=id, method="mcpServer/elicitation/request", params=params)
+    reply = json.loads(sys.stdin.readline())
+    assert reply["id"] == id and reply["result"] == expected, reply
+    return reply["result"]
+
+# Captured Codex MCP approval, including the persistence choices we must not echo.
+params = {
+    "threadId":"01a28db3-a928-7420-9fc9-ba25187c07cf", "turnId":"01a28db3-ab20-7530-a9a9-086c03677050",
+    "serverName":"kyanbasu_panel", "environmentId":None, "mode":"form",
+    "_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":"ping",
+             "tool_description":"Returns the probe token.","tool_params":{"tag":"test"},
+             "tool_params_display":[{"name":"tag","value":"test","display_name":"tag"}]},
+    "message":'Allow the kyanbasu_panel MCP server to run tool "ping"?',
+    "requestedSchema":{"type":"object","properties":{}}
+}
+tid, turn = params["threadId"], params["turnId"]
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "initialize":
+        send(id=req["id"], result={})
+    elif req["method"] == "thread/start":
+        assert req["params"]["approvalsReviewer"] == "user"
+        server = req["params"]["config"]["mcp_servers"]["kyanbasu_panel"]
+        send(id=req["id"], result={"thread":{"id":tid},"approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":False}})
+    elif req["method"] == "turn/start":
+        send(id=req["id"], result={"turn":{"id":turn}})
+        result = elicit(0, params, {"action":"accept","content":{}})
+        if result["action"] == "accept":
+            meta = params["_meta"]
+            call = {"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":meta["tool_name"],"arguments":meta["tool_params"]}}
+            output = subprocess.check_output([server["command"], *server["args"]], input=json.dumps(call), text=True)
+            text = json.loads(output)["result"]["content"][0]["text"]
+            send(method="item/agentMessage/delta", params={"threadId":tid,"turnId":turn,"itemId":"m","delta":text})
+        elicit(1, dict(params, serverName="foreign"), {"action":"decline"})
+        no_turn = params.copy()
+        del no_turn["turnId"]
+        elicit(2, no_turn, {"action":"cancel"})
+        for i, change in enumerate([
+            {"mode":"url"}, {"_meta":{}},
+            {"_meta":{"tool_name":"ping","tool_params":{"codex_approval_kind":"mcp_tool_call"}}},
+            {"_meta":dict(params["_meta"],codex_approval_kind="other")},
+            {"requestedSchema":{"type":"object","properties":{"x":{"type":"string"}}}},
+            {"requestedSchema":{"type":"object"}}, {"requestedSchema":{"type":"array","properties":{}}},
+            {"threadId":"other"}, {"turnId":"stale"},
+        ], 3):
+            elicit(i, dict(params, **change), {"action":"cancel"})
+        send(method="turn/completed", params={"threadId":tid,"turn":{"id":turn,"status":"completed"}})
+"#,
+    );
+    let policy = Arc::new(PermissionProbe::default());
+    let agent = CodexAgent::from_harness_config(
+        HarnessConfig::new()
+            .with_binary(&bin)
+            .with_permission_mode(acp_core::PermissionMode::Plan),
+    );
+    let server = acp_core::schema::McpServerStdio::new("kyanbasu_panel", bin.clone())
+        .args(vec!["--mcp".to_owned()]);
+    let agent = McpInjectingAgent::new(agent, vec![acp_core::schema::McpServer::Stdio(server)]);
+    let result = one_shot_prompt(
+        agent,
+        "/tmp",
+        "ping",
+        ClientOptions::new().with_permission_policy(policy.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.text, "pong");
+    let seen = policy.0.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for (i, req) in seen.iter().enumerate() {
+        let call = &req["toolCall"];
+        let raw = &call["rawInput"];
+        assert_eq!(call["toolCallId"], format!("codex-elicitation-{i}"));
+        assert_eq!(call["kind"], "other");
+        assert_eq!(call["title"], raw["message"]);
+        assert_eq!(raw["threadId"], req["sessionId"]);
+        assert_eq!(
+            raw["_meta"]["persist"],
+            serde_json::json!(["session", "always"])
+        );
+        let name = if i == 1 { "foreign" } else { "kyanbasu_panel" };
+        assert_eq!(
+            call["_meta"],
+            serde_json::json!({"acpUniverse":{
+                "mcpServer":{"name":name,"source":"codex_mcp_elicitation"},
+                "toolName":"ping","codexApprovalKind":"mcp_tool_call"
+            }})
+        );
+        let options = req["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["kind"], "allow_once");
+        assert_eq!(options[1]["kind"], "reject_once");
+    }
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
 #[tokio::test]
 async fn codex_adapter_end_to_end_over_mock_app_server() {
     let script = r#"#!/usr/bin/env python3
