@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
@@ -64,10 +65,44 @@ impl From<HarnessConfig> for CodexConfig {
     }
 }
 
+enum PendingRequest {
+    Reply(oneshot::Sender<acp::Result<Value>>),
+    StartTurn(String),
+}
+
+enum CancelState {
+    Running,
+    Pending(i64),
+    Sent,
+}
+
 struct ActiveTurn {
+    cancel: CancelState,
     turn_id: Option<String>,
     cx: SessionContext,
-    completion_tx: Option<oneshot::Sender<acp::Result<PromptResponse>>>,
+    completion_tx: oneshot::Sender<acp::Result<PromptResponse>>,
+}
+
+impl ActiveTurn {
+    // Called under the turns lock on either side of the cancel / ID race.
+    // The dispatcher must never await the interrupt reply it will itself read.
+    fn interrupt_if_ready(&mut self, thread: &str, process: &JsonLinesProcess) -> acp::Result<()> {
+        if let CancelState::Pending(id) = self.cancel
+            && let Some(turn_id) = &self.turn_id
+        {
+            process.send_json(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
+                "params": {"threadId": thread, "turnId": turn_id},
+            }))?;
+            self.cancel = CancelState::Sent;
+        }
+        Ok(())
+    }
+
+    fn started(&mut self, thread: &str, id: &str, process: &JsonLinesProcess) {
+        self.turn_id.get_or_insert_with(|| id.to_owned());
+        let _ = self.interrupt_if_ready(thread, process);
+    }
 }
 
 struct CodexSessionState {
@@ -80,8 +115,9 @@ struct CodexSessionState {
 
 struct AppServerHandle {
     process: Arc<JsonLinesProcess>,
+    _dispatcher: JoinSet<()>,
     next_id: AtomicI64,
-    pending_requests: Arc<Mutex<HashMap<i64, oneshot::Sender<acp::Result<Value>>>>>,
+    pending_requests: Arc<Mutex<HashMap<i64, PendingRequest>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     sessions: Arc<Mutex<HashMap<String, CodexSessionState>>>,
 }
@@ -108,7 +144,7 @@ impl AppServerHandle {
                 .map_err(acp::Error::from)?;
 
         let process = Arc::new(process);
-        let pending_requests: Arc<Mutex<HashMap<i64, oneshot::Sender<acp::Result<Value>>>>> =
+        let pending_requests: Arc<Mutex<HashMap<i64, PendingRequest>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turns: Arc<Mutex<HashMap<String, ActiveTurn>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -120,12 +156,16 @@ impl AppServerHandle {
         let disp_pending = Arc::clone(&pending_requests);
         let disp_turns = Arc::clone(&active_turns);
         let disp_sessions = Arc::clone(&sessions);
-        tokio::spawn(async move {
+        // Dropping the handle aborts the dispatcher and its permission tasks,
+        // including cancellation before the handle is registered.
+        let mut dispatcher = JoinSet::new();
+        dispatcher.spawn(async move {
+            let mut permissions = JoinSet::new();
             while let Some(line) = stdout_rx.recv().await {
                 let msg: IncomingRpcMessage = match serde_json::from_str(&line) {
                     Ok(m) => m,
-                    Err(err) => {
-                        warn!(%err, %line, "ignoring non-JSON-RPC line from codex app-server");
+                    Err(_) => {
+                        warn!("ignoring non-JSON-RPC line from codex app-server");
                         continue;
                     }
                 };
@@ -134,22 +174,47 @@ impl AppServerHandle {
                     // Response to one of our outgoing JSON-RPC requests
                     (Some(id), None) => {
                         if let Some(num_id) = id.as_i64()
-                            && let Some(tx) = disp_pending.lock().await.remove(&num_id)
+                            && let Some(pending) = disp_pending.lock().await.remove(&num_id)
                         {
                             let outcome = if let Some(err) = msg.error {
                                 Err(acp::Error::internal_error()
-                                    .data(format!("codex rpc error {}: {}", err.code, err.message)))
+                                    .data(format!("codex rpc error {}", err.code)))
                             } else {
                                 Ok(msg.result.unwrap_or(Value::Null))
                             };
-                            let _ = tx.send(outcome);
+                            // Bind the ID in wire order. A completion or approval can
+                            // already be queued behind this reply.
+                            match (pending, outcome) {
+                                (PendingRequest::Reply(tx), result) => {
+                                    let _ = tx.send(result);
+                                }
+                                (PendingRequest::StartTurn(thread), Ok(result)) => {
+                                    if let Some(id) =
+                                        result.pointer("/turn/id").and_then(Value::as_str)
+                                        && let Some(turn) = disp_turns.lock().await.get_mut(&thread)
+                                    {
+                                        turn.started(&thread, id, &disp_process);
+                                    }
+                                }
+                                (PendingRequest::StartTurn(thread), Err(err)) => {
+                                    if let Some(turn) = disp_turns.lock().await.remove(&thread) {
+                                        let _ = turn.completion_tx.send(Err(err));
+                                    }
+                                }
+                            }
                         }
                     }
                     // Server notification (streaming deltas, item updates, goals, autonomous wakeups)
                     (None, Some(method)) => {
                         let params = msg.params.unwrap_or(Value::Null);
-                        handle_server_notification(&method, &params, &disp_turns, &disp_sessions)
-                            .await;
+                        handle_server_notification(
+                            &method,
+                            &params,
+                            &disp_turns,
+                            &disp_sessions,
+                            &disp_process,
+                        )
+                        .await;
                     }
                     // Server request (interactive approvals, dynamic tool calls)
                     (Some(req_id), Some(method)) => {
@@ -157,7 +222,8 @@ impl AppServerHandle {
                         let proc_ref = Arc::clone(&disp_process);
                         let turns_ref = Arc::clone(&disp_turns);
                         let sessions_ref = Arc::clone(&disp_sessions);
-                        tokio::spawn(async move {
+                        while permissions.try_join_next().is_some() {}
+                        permissions.spawn(async move {
                             handle_server_request(
                                 req_id,
                                 &method,
@@ -174,20 +240,22 @@ impl AppServerHandle {
             }
 
             // Subprocess exited: fail any in-flight requests and turns cleanly.
-            let stderr = disp_process.stderr_snapshot();
-            let err_msg = format!("codex app-server disconnected (stderr: {stderr})");
-            for (_, tx) in disp_pending.lock().await.drain() {
-                let _ = tx.send(Err(acp::Error::internal_error().data(err_msg.clone())));
-            }
-            for (_, mut turn) in disp_turns.lock().await.drain() {
-                if let Some(tx) = turn.completion_tx.take() {
-                    let _ = tx.send(Err(acp::Error::internal_error().data(err_msg.clone())));
+            let err_msg = "codex app-server disconnected";
+            for (_, pending) in disp_pending.lock().await.drain() {
+                if let PendingRequest::Reply(tx) = pending {
+                    let _ = tx.send(Err(acp::Error::internal_error().data(err_msg)));
                 }
+            }
+            for (_, turn) in disp_turns.lock().await.drain() {
+                let _ = turn
+                    .completion_tx
+                    .send(Err(acp::Error::internal_error().data(err_msg)));
             }
         });
 
         let handle = Arc::new(Self {
             process,
+            _dispatcher: dispatcher,
             next_id: AtomicI64::new(1),
             pending_requests,
             active_turns,
@@ -195,7 +263,7 @@ impl AppServerHandle {
         });
 
         // Perform Codex app-server `initialize` + `initialized` handshake.
-        let init_res = handle
+        handle
             .request(
                 "initialize",
                 json!({
@@ -210,16 +278,28 @@ impl AppServerHandle {
                 }),
             )
             .await?;
-        debug!(?init_res, "codex app-server initialized");
+        debug!("codex app-server initialized");
 
         handle.notify("initialized", json!({}))?;
         Ok(handle)
     }
 
     async fn request(&self, method: &str, params: Value) -> acp::Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_requests.lock().await.insert(id, tx);
+        self.send_request(method, params, PendingRequest::Reply(tx))
+            .await?;
+        rx.await
+            .map_err(|_| acp::Error::internal_error().data("codex request channel closed"))?
+    }
+
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+        pending: PendingRequest,
+    ) -> acp::Result<i64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending_requests.lock().await.insert(id, pending);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -232,8 +312,7 @@ impl AppServerHandle {
             return Err(err.into());
         }
 
-        rx.await
-            .map_err(|_| acp::Error::internal_error().data("codex request channel closed"))?
+        Ok(id)
     }
 
     fn notify(&self, method: &str, params: Value) -> acp::Result<()> {
@@ -271,6 +350,7 @@ async fn handle_server_notification(
     params: &Value,
     active_turns: &Arc<Mutex<HashMap<String, ActiveTurn>>>,
     sessions: &Arc<Mutex<HashMap<String, CodexSessionState>>>,
+    process: &JsonLinesProcess,
 ) {
     let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
         trace!(method, "ignoring threadless codex notification");
@@ -281,10 +361,13 @@ async fn handle_server_notification(
         "turn/started" => {
             // In GPT-6.3 Astra Persistent Mode, Codex autonomously wakes up from Resting
             // and starts new turns without an explicit client `session/prompt`.
-            let has_explicit_turn = active_turns.lock().await.contains_key(thread_id);
-            if !has_explicit_turn
-                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
-            {
+            if let Some(turn) = active_turns.lock().await.get_mut(thread_id) {
+                if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                    turn.started(thread_id, id, process);
+                }
+                return;
+            }
+            if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
                 let _ = cx.notify_foreground_running(SessionId::new(thread_id.to_owned()));
             }
         }
@@ -369,19 +452,22 @@ async fn handle_server_notification(
             let outcome = match status {
                 "completed" => Ok(PromptResponse::new(StopReason::EndTurn)),
                 "interrupted" => Ok(PromptResponse::new(StopReason::Cancelled)),
-                "failed" => {
-                    let err_detail = params
-                        .pointer("/turn/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("codex turn failed");
-                    Err(acp::Error::internal_error().data(err_detail.to_owned()))
-                }
+                "failed" => Err(acp::Error::internal_error().data("codex turn failed")),
                 _ => Ok(PromptResponse::new(StopReason::EndTurn)),
             };
-            if let Some(mut turn) = active_turns.lock().await.remove(thread_id) {
-                if let Some(tx) = turn.completion_tx.take() {
-                    let _ = tx.send(outcome);
+            let completed = {
+                let mut turns = active_turns.lock().await;
+                if let Some(turn) = turns.get(thread_id)
+                    && (turn.turn_id.is_none()
+                        || turn.turn_id.as_deref()
+                            != params.pointer("/turn/id").and_then(Value::as_str))
+                {
+                    return;
                 }
+                turns.remove(thread_id)
+            };
+            if let Some(turn) = completed {
+                let _ = turn.completion_tx.send(outcome);
             } else if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
                 // Autonomous Persistent Mode turn finished -> return to Resting (`Idle` + live goal).
                 let v2_stop = match status {
@@ -760,9 +846,7 @@ impl AgentBackend for CodexBackend {
         let thread_id = resp
             .pointer("/thread/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                CoreError::Protocol(format!("codex thread/start missing thread.id: {resp}"))
-            })?
+            .ok_or_else(|| CoreError::Protocol("codex thread/start missing thread.id".into()))?
             .to_owned();
 
         let initial_effort = self
@@ -853,14 +937,23 @@ impl AgentBackend for CodexBackend {
         let (approval_policy, _) = permission_mode_to_codex(mode);
 
         let (completion_tx, completion_rx) = oneshot::channel();
-        server.active_turns.lock().await.insert(
-            thread_id.clone(),
-            ActiveTurn {
-                turn_id: None,
-                cx,
-                completion_tx: Some(completion_tx),
-            },
-        );
+        {
+            let mut turns = server.active_turns.lock().await;
+            if turns.contains_key(&thread_id) {
+                return Err(
+                    acp::Error::invalid_params().data("codex thread already has an active turn")
+                );
+            }
+            turns.insert(
+                thread_id.clone(),
+                ActiveTurn {
+                    cancel: CancelState::Running,
+                    turn_id: None,
+                    cx,
+                    completion_tx,
+                },
+            );
+        }
 
         let mut params = json!({
             "threadId": thread_id,
@@ -873,46 +966,40 @@ impl AgentBackend for CodexBackend {
             params["model"] = json!(model);
         }
 
-        let turn_start_res = server.request("turn/start", params).await;
-        match turn_start_res {
-            Ok(resp) => {
-                if let Some(turn_id) = resp.pointer("/turn/id").and_then(Value::as_str)
-                    && let Some(active) = server.active_turns.lock().await.get_mut(&thread_id)
-                {
-                    active.turn_id = Some(turn_id.to_owned());
-                }
-            }
+        let start_id = match server
+            .send_request(
+                "turn/start",
+                params,
+                PendingRequest::StartTurn(thread_id.clone()),
+            )
+            .await
+        {
+            Ok(id) => id,
             Err(err) => {
                 server.active_turns.lock().await.remove(&thread_id);
                 return Err(err);
             }
-        }
+        };
 
-        completion_rx
-            .await
-            .map_err(|_| acp::Error::internal_error().data("codex turn completion channel closed"))?
+        // turn/started and turn/completed can both precede the RPC reply.
+        // Forget that reply before accepting the next prompt on this thread.
+        let outcome = completion_rx.await;
+        server.pending_requests.lock().await.remove(&start_id);
+        outcome.map_err(|_| {
+            acp::Error::internal_error().data("codex turn completion channel closed")
+        })?
     }
 
     async fn cancel(&self, notif: CancelNotification) -> acp::Result<()> {
-        let server = self.ensure_server().await?;
-        let thread_id = notif.session_id.0.to_string();
-        let turn_id = server
-            .active_turns
-            .lock()
-            .await
-            .get(&thread_id)
-            .and_then(|t| t.turn_id.clone());
-
-        if let Some(turn_id) = turn_id {
-            let _ = server
-                .request(
-                    "turn/interrupt",
-                    json!({
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                    }),
-                )
-                .await;
+        let Some(server) = self.server.lock().await.clone() else {
+            return Ok(());
+        };
+        let thread = notif.session_id.0.as_ref();
+        if let Some(turn) = server.active_turns.lock().await.get_mut(thread)
+            && matches!(turn.cancel, CancelState::Running)
+        {
+            turn.cancel = CancelState::Pending(server.next_id.fetch_add(1, Ordering::Relaxed));
+            turn.interrupt_if_ready(thread, &server.process)?;
         }
         Ok(())
     }
@@ -1045,14 +1132,12 @@ impl AgentBackend for CodexBackend {
 #[derive(Clone)]
 pub struct CodexAgent {
     config: CodexConfig,
-    inner: DualProtocolAgent<CodexBackend>,
 }
 
 impl CodexAgent {
     #[must_use]
     pub fn new(config: CodexConfig) -> Self {
-        let inner = DualProtocolAgent::new(CodexBackend::new(config.clone()));
-        Self { config, inner }
+        Self { config }
     }
 
     #[must_use]
@@ -1079,7 +1164,22 @@ impl Default for CodexAgent {
 
 impl ConnectTo<Client> for CodexAgent {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        self.inner.connect_to(client).await
+        // Each connection owns its backend, even when the agent is cloned.
+        struct Disconnect(Arc<CodexBackend>);
+        impl Drop for Disconnect {
+            fn drop(&mut self) {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let backend = self.0.clone();
+                    runtime.spawn(async move { backend.shutdown().await });
+                }
+            }
+        }
+
+        let backend = Arc::new(CodexBackend::new(self.config));
+        let _guard = Disconnect(backend.clone());
+        DualProtocolAgent::from_arc(backend)
+            .connect_to(client)
+            .await
     }
 }
 
@@ -1087,6 +1187,17 @@ impl ConnectTo<Client> for CodexAgent {
 mod tests {
     use super::*;
     use acp_core::schema::{EnvVariable, McpServer, McpServerStdio};
+
+    #[tokio::test]
+    async fn cancel_without_server_does_not_launch_codex() {
+        let config = HarnessConfig::new().with_binary("/no/such/codex");
+        let backend = CodexBackend::new(config.into());
+        backend
+            .cancel(CancelNotification::new(SessionId::new("unknown")))
+            .await
+            .unwrap();
+        assert!(backend.server.lock().await.is_none());
+    }
 
     #[test]
     fn thread_start_requests_user_review_except_for_auto_approve() {

@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
@@ -88,6 +89,7 @@ struct ActiveTurnState {
 struct ClaudeSessionHandle {
     session_id: String,
     process: Arc<JsonLinesProcess>,
+    _dispatcher: JoinSet<()>,
     active_turn: Arc<Mutex<Option<ActiveTurnState>>>,
     effort: Arc<Mutex<String>>,
     ultracode: Arc<AtomicBool>,
@@ -132,12 +134,16 @@ impl ClaudeSessionHandle {
         let disp_subagents = Arc::clone(&subagent_ids);
         let disp_session_id = session_id.clone();
 
-        tokio::spawn(async move {
+        // Dropping the handle aborts the dispatcher and its permission tasks,
+        // including cancellation before the handle is registered.
+        let mut dispatcher = JoinSet::new();
+        dispatcher.spawn(async move {
+            let mut permissions = JoinSet::new();
             while let Some(line) = stdout_rx.recv().await {
                 let event: Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
-                    Err(err) => {
-                        warn!(%err, %line, "ignoring non-JSON line from claude stdout");
+                    Err(_) => {
+                        warn!("ignoring non-JSON line from claude stdout");
                         continue;
                     }
                 };
@@ -173,7 +179,8 @@ impl ClaudeSessionHandle {
                         let proc_ref = Arc::clone(&disp_process);
                         let turn_ref = Arc::clone(&disp_turn);
                         let sid = disp_session_id.clone();
-                        tokio::spawn(async move {
+                        while permissions.try_join_next().is_some() {}
+                        permissions.spawn(async move {
                             handle_control_request(&sid, &event, &proc_ref, &turn_ref).await;
                         });
                     }
@@ -186,11 +193,7 @@ impl ClaudeSessionHandle {
                                 .unwrap_or(false);
                             let cancelled = turn.cancelled.load(Ordering::Relaxed);
                             let outcome = if is_error && !cancelled {
-                                let detail = event
-                                    .get("result")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("claude turn failed");
-                                Err(acp::Error::internal_error().data(detail.to_owned()))
+                                Err(acp::Error::internal_error().data("claude turn failed"))
                             } else {
                                 let stop_reason = claude_result_stop_reason(&event, cancelled);
                                 Ok(PromptResponse::new(stop_reason))
@@ -206,14 +209,13 @@ impl ClaudeSessionHandle {
                 }
             }
 
-            // Process exited: fail any active turn cleanly with captured stderr.
-            let stderr = disp_process.stderr_snapshot();
+            // The process has latched EOF before we drain the active turn.
             if let Some(mut turn) = disp_turn.lock().await.take()
                 && let Some(tx) = turn.completion_tx.take()
             {
-                let _ = tx.send(Err(acp::Error::internal_error().data(format!(
-                    "claude process exited unexpectedly (stderr: {stderr})"
-                ))));
+                let _ = tx.send(Err(
+                    acp::Error::internal_error().data("claude process disconnected")
+                ));
             }
         });
 
@@ -226,6 +228,7 @@ impl ClaudeSessionHandle {
         Ok(Arc::new(Self {
             session_id,
             process,
+            _dispatcher: dispatcher,
             active_turn,
             effort: Arc::new(Mutex::new(initial_effort)),
             ultracode: Arc::new(AtomicBool::new(config.ultracode)),
@@ -506,9 +509,11 @@ impl ClaudeBackend {
 
     pub async fn shutdown_all(&self) {
         let drained: Vec<_> = self.sessions.lock().await.drain().collect();
+        let mut shutdowns = JoinSet::new();
         for (_, session) in drained {
-            session.process.shutdown().await;
+            shutdowns.spawn(async move { session.process.shutdown().await });
         }
+        shutdowns.join_all().await;
     }
 }
 
@@ -678,7 +683,6 @@ impl AgentBackend for ClaudeBackend {
                         "invalid Claude thought_level `{level}`; expected low|medium|high|xhigh|max"
                     )));
                 }
-                *session.effort.lock().await = level.to_owned();
                 let ctrl = build_control_request(
                     &Uuid::new_v4().to_string(),
                     json!({
@@ -686,14 +690,14 @@ impl AgentBackend for ClaudeBackend {
                         "effort": level,
                     }),
                 );
-                let _ = session.process.send_json(&ctrl);
+                session.process.send_json(&ctrl)?;
+                *session.effort.lock().await = level.to_owned();
             }
             "ultracode" => {
                 let Some(enabled) = req.value.as_bool() else {
                     return Err(acp::Error::invalid_params()
                         .data("`ultracode` expects a boolean value (Claude-only)"));
                 };
-                session.ultracode.store(enabled, Ordering::Relaxed);
                 let ctrl = build_control_request(
                     &Uuid::new_v4().to_string(),
                     json!({
@@ -701,7 +705,8 @@ impl AgentBackend for ClaudeBackend {
                         "enabled": enabled,
                     }),
                 );
-                let _ = session.process.send_json(&ctrl);
+                session.process.send_json(&ctrl)?;
+                session.ultracode.store(enabled, Ordering::Relaxed);
             }
             other => {
                 return Err(acp::Error::invalid_params()
@@ -789,14 +794,12 @@ impl AgentBackend for ClaudeBackend {
 #[derive(Clone)]
 pub struct ClaudeAgent {
     config: ClaudeConfig,
-    inner: DualProtocolAgent<ClaudeBackend>,
 }
 
 impl ClaudeAgent {
     #[must_use]
     pub fn new(config: ClaudeConfig) -> Self {
-        let inner = DualProtocolAgent::new(ClaudeBackend::new(config.clone()));
-        Self { config, inner }
+        Self { config }
     }
 
     #[must_use]
@@ -823,6 +826,21 @@ impl Default for ClaudeAgent {
 
 impl ConnectTo<Client> for ClaudeAgent {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        self.inner.connect_to(client).await
+        // Each connection owns its backend, even when the agent is cloned.
+        struct Disconnect(Arc<ClaudeBackend>);
+        impl Drop for Disconnect {
+            fn drop(&mut self) {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let backend = self.0.clone();
+                    runtime.spawn(async move { backend.shutdown_all().await });
+                }
+            }
+        }
+
+        let backend = Arc::new(ClaudeBackend::new(self.config));
+        let _guard = Disconnect(backend.clone());
+        DualProtocolAgent::from_arc(backend)
+            .connect_to(client)
+            .await
     }
 }

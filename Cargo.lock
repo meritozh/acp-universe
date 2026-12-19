@@ -58,6 +58,7 @@ dependencies = [
  "agent-client-protocol",
  "async-trait",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -90,6 +91,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

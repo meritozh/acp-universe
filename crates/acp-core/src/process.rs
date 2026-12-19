@@ -1,18 +1,19 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
-use tracing::{debug, trace, warn};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
 
 use crate::error::{CoreError, Result};
 use crate::harness::{HarnessConfig, HarnessHealth, HarnessKind};
 
-const MAX_STDERR_LINES: usize = 200;
+const MAX_STDERR_BYTES: usize = 4096;
 
 /// Resolve a binary name or path against `$PATH`.
 #[must_use]
@@ -86,6 +87,27 @@ pub async fn probe_harness(kind: HarnessKind, config: &HarnessConfig) -> Harness
     }
 }
 
+// Keep the group guard inside the supervisor so runtime teardown also kills
+// descendants if the grace period cannot finish.
+#[cfg(unix)]
+struct ProcessGroup(libc::pid_t);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn signal(&self, signal: libc::c_int) -> bool {
+        // SAFETY: the child was launched with process_group(0), so its positive
+        // PID names the new group. Never signal the host's group (pgid 0).
+        self.0 > 0 && unsafe { libc::killpg(self.0, signal) } == 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+    }
+}
+
 /// A managed line-delimited JSON subprocess (NDJSON over stdio).
 ///
 /// Used by native-protocol translators (`acp-codex` -> `codex app-server`,
@@ -93,8 +115,10 @@ pub async fn probe_harness(kind: HarnessKind, config: &HarnessConfig) -> Harness
 pub struct JsonLinesProcess {
     command_label: String,
     stdin_tx: mpsc::UnboundedSender<String>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    private_stderr: AtomicBool,
+    closed: Arc<AtomicBool>,
+    shutdown: watch::Sender<()>,
 }
 
 impl JsonLinesProcess {
@@ -112,6 +136,9 @@ impl JsonLinesProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg(unix)]
+        cmd.process_group(0);
+
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -119,13 +146,16 @@ impl JsonLinesProcess {
             cmd.env(k, v);
         }
 
-        let command_label = format!("{} {}", binary.display(), args.join(" "));
+        let command_label = binary.display().to_string();
         debug!(command = %command_label, "spawning JSON-lines subprocess");
 
         let mut child = cmd.spawn().map_err(|source| CoreError::SpawnFailed {
             command: command_label.clone(),
             source,
         })?;
+
+        #[cfg(unix)]
+        let group = ProcessGroup(child.id().expect("new child has a PID") as libc::pid_t);
 
         let mut child_stdin = child
             .stdin
@@ -135,20 +165,19 @@ impl JsonLinesProcess {
             .stdout
             .take()
             .ok_or_else(|| CoreError::Protocol("child stdout unavailable".into()))?;
-        let child_stderr = child
+        let mut child_stderr = child
             .stderr
             .take()
             .ok_or_else(|| CoreError::Protocol("child stderr unavailable".into()))?;
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<String>();
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_BYTES)));
 
         // Stdin writer task
         let writer_label = command_label.clone();
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(line) = stdin_rx.recv().await {
-                trace!(target: "acp_core::wire::out", command = %writer_label, line = %line);
                 if let Err(err) = child_stdin.write_all(line.as_bytes()).await {
                     warn!(command = %writer_label, %err, "failed writing to child stdin");
                     break;
@@ -167,36 +196,63 @@ impl JsonLinesProcess {
             let _ = child_stdin.shutdown().await;
         });
 
-        // Stdout reader task
-        let reader_label = command_label.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(child_stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                trace!(target: "acp_core::wire::in", command = %reader_label, line = %line);
-                if stdout_tx.send(line).is_err() {
-                    break;
+        // Read fixed chunks, even for an arbitrarily long unterminated line.
+        // Never log CLI output or include it in public errors. Both stderr and
+        // wire frames can echo credentials, MCP config and command arguments.
+        let stderr_buf = Arc::clone(&stderr_tail);
+        let stderr_reader = tokio::spawn(async move {
+            let mut buf = [0; MAX_STDERR_BYTES];
+            while let Ok(n @ 1..) = child_stderr.read(&mut buf).await {
+                if let Ok(mut tail) = stderr_buf.lock() {
+                    let excess = (tail.len() + n).saturating_sub(MAX_STDERR_BYTES);
+                    tail.drain(..excess);
+                    tail.extend(&buf[..n]);
                 }
             }
-            debug!(command = %reader_label, "child stdout closed");
         });
 
-        // Stderr tail capture task
-        let stderr_buf = Arc::clone(&stderr_tail);
-        let err_label = command_label.clone();
+        // The only sender belongs to the process handle. Its drop also wakes
+        // this task if the connection is cancelled halfway through initialize.
+        let (shutdown, mut stop) = watch::channel(());
+        let closed = Arc::new(AtomicBool::new(false));
+        let terminal = closed.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(child_stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                debug!(target: "acp_core::stderr", command = %err_label, line = %line);
-                if let Ok(mut guard) = stderr_buf.lock() {
-                    if guard.len() >= MAX_STDERR_LINES {
-                        guard.pop_front();
+            {
+                let mut lines = BufReader::new(child_stdout).lines();
+                let read_stdout = async {
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if !line.trim().is_empty() && stdout_tx.send(line).is_err() {
+                            break;
+                        }
                     }
-                    guard.push_back(line);
+                };
+                tokio::pin!(read_stdout);
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    _ = &mut read_stdout => {}
+                    _ = child.wait() => {
+                        // Drain already-written replies, but a descendant may
+                        // have inherited the pipe and never close it.
+                        let _ = tokio::time::timeout(Duration::from_millis(100), read_stdout).await;
+                    }
                 }
             }
+            // Latch before the dispatcher sees EOF and drains its waiters.
+            terminal.store(true, Ordering::Release);
+            drop(stdout_tx);
+            writer.abort();
+            #[cfg(unix)]
+            {
+                if group.signal(libc::SIGTERM) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                drop(group); // SIGKILL even if the group leader already exited.
+            }
+            #[cfg(not(unix))]
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            stderr_reader.abort();
+            drop(stop);
         });
 
         Ok((
@@ -204,7 +260,14 @@ impl JsonLinesProcess {
                 command_label,
                 stdin_tx,
                 stderr_tail,
-                child: Arc::new(tokio::sync::Mutex::new(Some(child))),
+                private_stderr: AtomicBool::new(
+                    !env.is_empty()
+                        || args
+                            .iter()
+                            .any(|arg| arg == "--mcp-config" || arg.starts_with("--mcp-config=")),
+                ),
+                closed,
+                shutdown,
             },
             stdout_rx,
         ))
@@ -212,36 +275,76 @@ impl JsonLinesProcess {
 
     /// Queue a JSON value as a single newline-delimited message to stdin.
     pub fn send_json(&self, value: &serde_json::Value) -> Result<()> {
+        if value.pointer("/params/config/mcp_servers").is_some() {
+            self.private_stderr.store(true, Ordering::Release);
+        }
         let encoded = serde_json::to_string(value)?;
         self.send_raw_line(encoded)
     }
 
     /// Queue a pre-serialized line to stdin.
     pub fn send_raw_line(&self, line: String) -> Result<()> {
-        self.stdin_tx.send(line).map_err(|_| {
-            CoreError::Protocol(format!(
-                "subprocess `{}` stdin channel closed (stderr: {})",
-                self.command_label,
-                self.stderr_snapshot()
-            ))
-        })
+        if self.closed.load(Ordering::Acquire) || self.stdin_tx.send(line).is_err() {
+            return Err(CoreError::Protocol(format!(
+                "subprocess `{}` disconnected",
+                self.command_label
+            )));
+        }
+        Ok(())
     }
 
-    /// Snapshot recent stderr output for diagnostics.
+    /// Bounded stderr for local debugging only. Withhold the entire snapshot
+    /// for private launches. A byte tail can start halfway through a secret.
     #[must_use]
     pub fn stderr_snapshot(&self) -> String {
+        if self.private_stderr.load(Ordering::Acquire) {
+            return "[redacted]".into();
+        }
         self.stderr_tail
             .lock()
-            .map(|guard| guard.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .map(|mut tail| String::from_utf8_lossy(tail.make_contiguous()).into_owned())
             .unwrap_or_default()
     }
 
-    /// Terminate the subprocess gracefully/forcefully.
+    /// Close stdin, terminate the process group and wait for the child to be reaped.
     pub async fn shutdown(&self) {
-        let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown.send(());
+        self.shutdown.closed().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stderr_is_byte_bounded_and_never_in_process_errors() {
+        let args = [
+            "-c".into(),
+            r#"printf '%064000d%s' 0 "$SOCKET" >&2; read line"#.into(),
+            "--mcp-config".into(),
+            r#"{"mcpServers":{"SENTINEL-argv":{}}}"#.into(),
+        ];
+        let env = BTreeMap::from([("SOCKET".into(), "/tmp/SENTINEL-env.sock".into())]);
+        let (process, _lines) =
+            JsonLinesProcess::spawn(Path::new("/bin/sh"), &args, None, &env).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while process.stderr_tail.lock().unwrap().back() != Some(&b'k') {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(process.stderr_tail.lock().unwrap().len(), MAX_STDERR_BYTES);
+        assert_eq!(process.stderr_snapshot(), "[redacted]");
+        process.shutdown().await;
+        let error = process.send_raw_line("ping".into()).unwrap_err();
+        assert!(!error.to_string().contains("SENTINEL"));
+        let Err(error) = JsonLinesProcess::spawn(Path::new("/no/such/cli"), &args, None, &env)
+        else {
+            panic!("missing CLI spawned");
+        };
+        assert!(!error.to_string().contains("SENTINEL"));
     }
 }
