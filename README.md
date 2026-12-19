@@ -81,3 +81,13 @@ let result = one_shot_prompt_v2(
 ).await?;
 println!("{} (bg tasks: {})", result.text, result.background_work.len());
 ```
+
+### 7. Embedding in a host with its own permission UI
+
+Behaviour verified by `cargo test --workspace` and by a host (Kyanbasu) driving `ClaudeAgent` and `CodexAgent` in-process:
+
+- Claude: unless `PermissionMode::AutoApprove`, the CLI runs with `--permission-prompts host --permission-prompt-tool stdio`, so tool permission requests reach the ACP client as `session/request_permission`. Without the tool flag Claude emits `permission_denied` and the client never sees the request.
+- Codex: `CodexConfig::strict_mcp_config` exposes only the MCP servers from `session/new`. It requires a dedicated app-server (no `use_daemon`), disables inherited servers by name and checks `mcpServerStatus/list`. `thread/start` replies are validated for approval policy, sandbox and a user approvals reviewer.
+- Approval requests carry structured MCP provenance (`acpUniverse.mcpServer.name`, plus source and kind) so a host can recognise its own server instead of trusting display text. Codex file-change approvals include the matching patch.
+- Each connection owns its CLI process group: closing it sends TERM, then KILL. Cancelling before the turn id is known is latched. CLI stderr is redacted.
+- Standard permission options include `allow_always`; a host that wants once-only decisions must refuse it.
