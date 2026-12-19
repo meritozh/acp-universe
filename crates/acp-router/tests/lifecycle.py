@@ -43,7 +43,7 @@ for line in sys.stdin:
     elif method == "thread/start":
         config = req["params"].get("config")
         send(id=req["id"], result=dict(thread=dict(id="T"), approvalPolicy="on-request",
-                                        sandbox=dict(type="workspaceWrite")))
+                                        approvalsReviewer="user", sandbox=dict(type="workspaceWrite")))
     elif method == "turn/start" or req.get("type") == "user":
         count += 1
         if case.startswith("cancel-"):

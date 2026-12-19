@@ -299,9 +299,10 @@ for line in sys.stdin:
     if req["method"] == "initialized": continue
     result = {}
     if req["method"] == "thread/start":
-        result = {"thread":{"id":"T"}, "approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}
+        result = {"thread":{"id":"T"}, "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}
         field = req["params"]["cwd"].split("/")[-1]
         if field == "approvalPolicy": result[field] = "never"
+        elif field == "approvalsReviewer": result[field] = "auto_review"
         elif field == "sandbox": result[field] = {"type":"workspaceWrite"}
         else: del result[field.removeprefix("missing-")]
     print(json.dumps({"id":req["id"],"result":result}), flush=True)
@@ -315,7 +316,7 @@ for line in sys.stdin:
     let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
         .await
         .unwrap();
-    for field in ["approvalPolicy", "sandbox"] {
+    for field in ["approvalPolicy", "approvalsReviewer", "sandbox"] {
         for prefix in ["", "missing-"] {
             let error = client
                 .new_session(format!("/tmp/{prefix}{field}"))
@@ -353,7 +354,7 @@ for line in sys.stdin:
     elif method == "thread/start":
         assert p["cwd"] == "/tmp/"+case
         assert p["config"]["mcp_servers"] == {"foreign":{"enabled":False},"panel":{"command":"/mock","args":[]}}
-        result = {"thread":{"id":case}, "approvalPolicy":"on-request", "sandbox":{"type":"readOnly"}}
+        result = {"thread":{"id":case}, "approvalPolicy":"on-request","approvalsReviewer":"user", "sandbox":{"type":"readOnly"}}
     elif method == "mcpServerStatus/list":
         assert p["threadId"] == case
         data = [{"name":"panel","runtimeStatus":"connected","tools":{"ping":{}}},
@@ -446,7 +447,7 @@ for line in sys.stdin:
     elif req["method"] == "thread/start":
         assert req["params"]["approvalsReviewer"] == "user"
         server = req["params"]["config"]["mcp_servers"]["kyanbasu_panel"]
-        send(id=req["id"], result={"thread":{"id":tid},"approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":False}})
+        send(id=req["id"], result={"thread":{"id":tid},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":False}})
     elif req["method"] == "turn/start":
         send(id=req["id"], result={"turn":{"id":turn}})
         result = elicit(0, params, {"action":"accept","content":{}})
@@ -535,7 +536,7 @@ for line in sys.stdin:
     if req["method"] == "initialize":
         send(id=req["id"], result={})
     elif req["method"] == "thread/start":
-        send(id=req["id"], result={"thread":{"id":"T"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}})
+        send(id=req["id"], result={"thread":{"id":"T"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}})
     elif req["method"] == "turn/start":
         send(id=req["id"], result={"turn":{"id":"U"}})
         scope = dict(threadId="T", turnId="U")

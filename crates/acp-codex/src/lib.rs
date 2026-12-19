@@ -865,6 +865,11 @@ fn validate_thread_permissions(reply: &Value, mode: PermissionMode) -> Result<()
             "codex thread/start approvalPolicy mismatch: expected {policy}"
         )));
     }
+    if mode != PermissionMode::AutoApprove && reply["approvalsReviewer"] != "user" {
+        return Err(CoreError::Protocol(
+            "codex thread/start approvalsReviewer mismatch: expected user".into(),
+        ));
+    }
     // thread/start takes a SandboxMode string and returns a tagged SandboxPolicy.
     let expected_type = match sandbox {
         "read-only" => "readOnly",
