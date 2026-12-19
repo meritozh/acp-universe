@@ -445,6 +445,61 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_file_approval_includes_the_matching_patch() {
+    let bin = write_executable_script(
+        "mock-codex-patch",
+        r#"#!/usr/bin/env python3
+import sys, json
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+def changes(path):
+    return [{"path": path, "kind": {"type":"add"}, "diff":"HI\n"}]
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "initialize":
+        send(id=req["id"], result={})
+    elif req["method"] == "thread/start":
+        send(id=req["id"], result={"thread":{"id":"T"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}})
+    elif req["method"] == "turn/start":
+        send(id=req["id"], result={"turn":{"id":"U"}})
+        scope = dict(threadId="T", turnId="U")
+        for item in ["a","b"]:
+            send(method="item/started", params=dict(scope, item=dict(type="fileChange",id=item,changes=changes(item))))
+        send(method="item/fileChange/patchUpdated", params=dict(scope,itemId="b",changes=changes("updated")))
+        send(method="item/fileChange/patchUpdated", params=dict(scope,turnId="old",itemId="a",changes=changes("stale")))
+        for i, item in enumerate(["a","b"]):
+            send(id=i,method="item/fileChange/requestApproval",params=dict(scope,itemId=item,reason=None,grantRoot=None))
+            reply = json.loads(sys.stdin.readline())
+            assert reply["result"]["decision"] == ["accept","decline"][i]
+        send(method="turn/completed", params=dict(threadId="T",turn={"id":"U","status":"completed"}))
+"#,
+    );
+    let policy = Arc::new(PermissionProbe::default());
+    let agent = CodexAgent::from_harness_config(
+        HarnessConfig::new()
+            .with_binary(&bin)
+            .with_permission_mode(acp_core::PermissionMode::Plan),
+    );
+    one_shot_prompt(
+        agent,
+        "/tmp",
+        "patch",
+        ClientOptions::new().with_permission_policy(policy.clone()),
+    )
+    .await
+    .unwrap();
+    let seen = policy.0.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for (i, path) in ["a", "updated"].iter().enumerate() {
+        assert_eq!(
+            seen[i]["toolCall"]["rawInput"]["changes"],
+            serde_json::json!([{"path":path,"kind":{"type":"add"},"diff":"HI\n"}])
+        );
+    }
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
 async fn codex_adapter_end_to_end_over_mock_app_server() {
     let script = r#"#!/usr/bin/env python3
 import sys, json

@@ -79,6 +79,7 @@ enum CancelState {
 struct ActiveTurn {
     cancel: CancelState,
     turn_id: Option<String>,
+    file_changes: HashMap<String, Value>,
     cx: SessionContext,
     completion_tx: oneshot::Sender<acp::Result<PromptResponse>>,
 }
@@ -218,7 +219,19 @@ impl AppServerHandle {
                     }
                     // Server request (interactive approvals, dynamic tool calls)
                     (Some(req_id), Some(method)) => {
-                        let params = msg.params.unwrap_or(Value::Null);
+                        let mut params = msg.params.unwrap_or(Value::Null);
+                        // Codex sends the patch separately. Snapshot it in wire order,
+                        // before a later update or completion can overtake the request.
+                        if method == "item/fileChange/requestApproval"
+                            && let Some(thread) = params["threadId"].as_str()
+                            && let Some(turn_id) = params["turnId"].as_str()
+                            && let Some(item) = params["itemId"].as_str()
+                            && let Some(turn) = disp_turns.lock().await.get(thread)
+                            && turn.turn_id.as_deref() == Some(turn_id)
+                            && let Some(changes) = turn.file_changes.get(item)
+                        {
+                            params["changes"] = changes.clone();
+                        }
                         let proc_ref = Arc::clone(&disp_process);
                         let turns_ref = Arc::clone(&disp_turns);
                         let sessions_ref = Arc::clone(&disp_sessions);
@@ -356,6 +369,28 @@ async fn handle_server_notification(
         trace!(method, "ignoring threadless codex notification");
         return;
     };
+
+    if (method == "item/fileChange/patchUpdated"
+        || (matches!(method, "item/started" | "item/completed")
+            && params["item"]["type"] == "fileChange"))
+        && let Some(turn_id) = params["turnId"].as_str()
+        && let Some(turn) = active_turns.lock().await.get_mut(thread_id)
+        && turn.turn_id.as_deref() == Some(turn_id)
+    {
+        let (id, changes) = if method == "item/fileChange/patchUpdated" {
+            (&params["itemId"], &params["changes"])
+        } else {
+            let item = &params["item"];
+            (&item["id"], &item["changes"])
+        };
+        if let Some(id) = id.as_str() {
+            if method == "item/completed" {
+                turn.file_changes.remove(id);
+            } else if changes.is_array() {
+                turn.file_changes.insert(id.to_owned(), changes.clone());
+            }
+        }
+    }
 
     match method {
         "turn/started" => {
@@ -949,6 +984,7 @@ impl AgentBackend for CodexBackend {
                 ActiveTurn {
                     cancel: CancelState::Running,
                     turn_id: None,
+                    file_changes: HashMap::new(),
                     cx,
                     completion_tx,
                 },
