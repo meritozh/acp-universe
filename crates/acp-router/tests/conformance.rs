@@ -356,7 +356,7 @@ for line in sys.stdin:
     method, p = req["method"], req.get("params")
     if method == "initialized": continue
     result = {}
-    if method == "initialize": result={"userAgent":"codex/0.178.0 (mock)"}
+    if method == "initialize": result={"userAgent":"codex/99.0.0 (mock)"}
     if method == "config/read":
         assert p["includeLayers"]
         case = p["cwd"].split("/")[-1]

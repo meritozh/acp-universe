@@ -1,5 +1,5 @@
-//! Codex 0.178.0 has no RPC for the complete model tool inventory.
-//! Pin the audited registration inputs, including the startup model catalog.
+//! Codex app-server (checked on 0.178.0) has no RPC for the complete model tool
+//! inventory. Verify the tool registration inputs, including the startup model catalog.
 use super::*;
 use std::path::Path;
 use std::process::Stdio;

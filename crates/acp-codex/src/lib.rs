@@ -52,7 +52,8 @@ pub struct CodexConfig {
     /// `codex app-server proxy` instead of spawning an ephemeral server process.
     pub use_daemon: bool,
     /// One fresh thread, direct tools and only session-supplied MCP servers.
-    /// Requires the audited Codex 0.178.0 app-server and its model catalog.
+    /// Not tied to a CLI version: startup verifies the effective config, model
+    /// catalog, thread permissions and MCP inventory, and fails closed on mismatch.
     #[serde(default)]
     pub strict_mcp_config: bool,
     /// Optional Unix domain socket path passed to `codex app-server proxy --sock <PATH>`.
@@ -340,7 +341,7 @@ impl AppServerHandle {
         });
 
         // Perform Codex app-server `initialize` + `initialized` handshake.
-        let init = handle
+        handle
             .request(
                 "initialize",
                 json!({
@@ -355,17 +356,6 @@ impl AppServerHandle {
                 }),
             )
             .await?;
-        if strict
-            && !init["userAgent"]
-                .as_str()
-                .and_then(|ua| ua.split(" (").next())
-                .is_some_and(|agent| agent.ends_with("/0.178.0"))
-        {
-            return Err(CoreError::Protocol(
-                "Codex tool posture requires verified CLI 0.178.0".into(),
-            )
-            .into());
-        }
         debug!("codex app-server initialized");
 
         handle.notify("initialized", json!({}))?;
