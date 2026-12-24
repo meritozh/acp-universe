@@ -2,7 +2,7 @@
 //!
 //! Spawns `claude -p --verbose --input-format stream-json --output-format stream-json --include-partial-messages`
 //! per ACP session and translates NDJSON events (`stream_event`, `assistant`, `user` tool results,
-//! `control_request`, `result`) directly into ACP v1 notifications and permission round-trips.
+//! `control_request`, `result`) directly into ACP v2 notifications and permission round-trips.
 
 pub mod protocol;
 
@@ -12,17 +12,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use acp_core::acp::{self, Client, ConnectTo};
+use acp_core::schema as v2;
 use acp_core::schema::{
-    AgentCapabilities, CancelNotification, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer, Meta, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionRequest, SessionId, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields,
+    AgentCapabilities, CancelSessionNotification, Implementation, McpCapabilities,
+    McpHttpCapabilities, McpServer, McpStdioCapabilities, Meta, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptEmbeddedContextCapabilities,
+    PromptImageCapabilities, PromptRequest, RequestPermissionRequest, RequestPermissionSubject,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOptionValue,
+    SessionId, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    ToolCallId, ToolCallUpdate,
 };
-use acp_core::schema_v2 as v2;
 use acp_core::{
-    AgentBackend, CoreError, DualProtocolAgent, HarnessConfig, HarnessHealth, HarnessKind,
+    AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
     interpret_permission_response, mcp_servers_to_claude_json, probe_harness,
     standard_permission_options,
@@ -79,7 +80,7 @@ impl From<HarnessConfig> for ClaudeConfig {
 
 struct ActiveTurnState {
     cx: SessionContext,
-    completion_tx: Option<oneshot::Sender<acp::Result<PromptResponse>>>,
+    completion_tx: Option<oneshot::Sender<acp::Result<StopReason>>>,
     streamed_any_text: bool,
     streamed_any_thought: bool,
     announced_tools: HashSet<String>,
@@ -109,8 +110,7 @@ impl ClaudeSessionHandle {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let merged_mcp =
-            mcp_servers_to_claude_json(mcp_servers, config.mcp_config_json.as_deref());
+        let merged_mcp = mcp_servers_to_claude_json(mcp_servers, config.mcp_config_json.as_deref());
 
         let binary = config.base.effective_binary(HarnessKind::Claude);
         let args = build_claude_args(
@@ -195,8 +195,7 @@ impl ClaudeSessionHandle {
                             let outcome = if is_error && !cancelled {
                                 Err(acp::Error::internal_error().data("claude turn failed"))
                             } else {
-                                let stop_reason = claude_result_stop_reason(&event, cancelled);
-                                Ok(PromptResponse::new(stop_reason))
+                                Ok(claude_result_stop_reason(&event, cancelled))
                             };
                             if let Some(tx) = turn.completion_tx.take() {
                                 let _ = tx.send(outcome);
@@ -252,32 +251,32 @@ async fn handle_workflow_translation(
         return;
     };
 
+    let sid = SessionId::new(session_id.to_owned());
+
     if let Some(tool_update) = wf.tool_update {
-        let _ = cx.send_tool_call_update(SessionId::new(session_id.to_owned()), tool_update);
+        let _ = cx.send_tool_call_update(&sid, tool_update);
     }
     if let Some(wf_id) = wf.workflow_tool_id {
-        let bg_tool = v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
-            v2::ToolCallId::new(wf_id),
-        ));
+        let bg_tool =
+            v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(v2::ToolCallId::new(wf_id)));
         if wf.workflow_active {
-            let _ = cx.register_background_work(SessionId::new(session_id.to_owned()), bg_tool);
+            let _ = cx.register_background_work(&sid, bg_tool);
         } else {
-            let _ = cx.complete_background_work(SessionId::new(session_id.to_owned()), &bg_tool);
+            let _ = cx.complete_background_work(&sid, &bg_tool);
         }
     }
     if let Some(plan) = wf.plan {
-        let _ = cx.send_plan(SessionId::new(session_id.to_owned()), plan);
+        let _ = cx.send_plan(&sid, plan);
     }
     for (child_id, sub_update, active) in wf.subagent_updates {
         subagent_ids.lock().await.insert(child_id.clone());
-        let _ = cx.send_subagent_update(SessionId::new(session_id.to_owned()), sub_update);
-        let bg_sub = v2::BackgroundWork::Subagent(v2::BackgroundSubagent::new(
-            v2::SessionId::new(child_id),
-        ));
+        let _ = cx.send_subagent_update(&sid, sub_update);
+        let bg_sub =
+            v2::BackgroundWork::Subagent(v2::BackgroundSubagent::new(v2::SessionId::new(child_id)));
         if active {
-            let _ = cx.register_background_work(SessionId::new(session_id.to_owned()), bg_sub);
+            let _ = cx.register_background_work(&sid, bg_sub);
         } else {
-            let _ = cx.complete_background_work(SessionId::new(session_id.to_owned()), &bg_sub);
+            let _ = cx.complete_background_work(&sid, &bg_sub);
         }
     }
 }
@@ -292,6 +291,7 @@ async fn handle_stream_event(
     let Some(turn) = guard.as_mut() else {
         return;
     };
+    let sid = SessionId::new(session_id);
 
     match inner_type {
         "content_block_start" => {
@@ -300,7 +300,7 @@ async fn handle_stream_event(
                 && let Some(call) = claude_tool_use_to_acp(block)
             {
                 turn.announced_tools.insert(call.tool_call_id.0.to_string());
-                let _ = turn.cx.send_tool_call(SessionId::new(session_id), call);
+                let _ = turn.cx.send_tool_call_update(&sid, call);
             }
         }
         "content_block_delta" => {
@@ -313,7 +313,7 @@ async fn handle_stream_event(
                         && !text.is_empty()
                     {
                         turn.streamed_any_text = true;
-                        let _ = turn.cx.send_text_chunk(SessionId::new(session_id), text);
+                        let _ = turn.cx.send_text_chunk(&sid, text);
                     }
                 }
                 Some("thinking_delta") => {
@@ -321,9 +321,7 @@ async fn handle_stream_event(
                         && !thinking.is_empty()
                     {
                         turn.streamed_any_thought = true;
-                        let _ = turn
-                            .cx
-                            .send_thought_chunk(SessionId::new(session_id), thinking);
+                        let _ = turn.cx.send_thought_chunk(&sid, thinking);
                     }
                 }
                 _ => {}
@@ -345,6 +343,7 @@ async fn handle_assistant_event(
     let Some(turn) = guard.as_mut() else {
         return;
     };
+    let sid = SessionId::new(session_id);
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
@@ -352,21 +351,21 @@ async fn handle_assistant_event(
                 if let Some(text) = block.get("text").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    let _ = turn.cx.send_text_chunk(SessionId::new(session_id), text);
+                    let _ = turn.cx.send_text_chunk(&sid, text);
                 }
             }
             Some("thinking") if !turn.streamed_any_thought => {
                 if let Some(text) = block.get("thinking").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    let _ = turn.cx.send_thought_chunk(SessionId::new(session_id), text);
+                    let _ = turn.cx.send_thought_chunk(&sid, text);
                 }
             }
             Some("tool_use") => {
                 if let Some(call) = claude_tool_use_to_acp(block) {
                     let id = call.tool_call_id.0.to_string();
                     if turn.announced_tools.insert(id) {
-                        let _ = turn.cx.send_tool_call(SessionId::new(session_id), call);
+                        let _ = turn.cx.send_tool_call_update(&sid, call);
                     }
                 }
             }
@@ -392,14 +391,13 @@ async fn handle_user_tool_results(
     let Some(turn) = guard.as_ref() else {
         return;
     };
+    let sid = SessionId::new(session_id);
 
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_result")
             && let Some(update) = claude_tool_result_to_acp(block)
         {
-            let _ = turn
-                .cx
-                .send_tool_call_update(SessionId::new(session_id), update);
+            let _ = turn.cx.send_tool_call_update(&sid, update);
         }
     }
 }
@@ -454,19 +452,21 @@ async fn handle_control_request(
                 json!({"mcpServer": {"name": name, "source": source}}),
             )]))
         });
+        let title = format!("Allow {tool_name}");
+        let mut tc = ToolCallUpdate::new(ToolCallId::new(tool_use_id.to_owned()))
+            .title(title.clone())
+            .name(tool_name.to_owned())
+            .kind(infer_tool_kind(tool_name))
+            .raw_input(tool_input.clone());
+        if let Some(meta) = meta {
+            tc = tc.meta(meta);
+        }
         let acp_req = RequestPermissionRequest::new(
             SessionId::new(session_id.to_owned()),
-            ToolCallUpdate::new(
-                ToolCallId::new(tool_use_id.to_owned()),
-                ToolCallUpdateFields::new()
-                    .title(format!("Allow {tool_name}"))
-                    .name(tool_name.to_owned())
-                    .kind(infer_tool_kind(tool_name))
-                    .raw_input(tool_input.clone()),
-            )
-            .meta(meta),
+            title,
             options.clone(),
-        );
+        )
+        .subject(RequestPermissionSubject::from(tc));
         match cx.request_permission(acp_req).await {
             Ok(resp) => interpret_permission_response(&resp, &options),
             Err(err) => {
@@ -525,10 +525,19 @@ impl AgentBackend for ClaudeBackend {
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        AgentCapabilities::new()
-            .load_session(true)
-            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
-            .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
+        AgentCapabilities::new().session(
+            SessionCapabilities::new()
+                .prompt(
+                    PromptCapabilities::new()
+                        .image(PromptImageCapabilities::new())
+                        .embedded_context(PromptEmbeddedContextCapabilities::new()),
+                )
+                .mcp(
+                    McpCapabilities::new()
+                        .stdio(McpStdioCapabilities::new())
+                        .http(McpHttpCapabilities::new()),
+                ),
+        )
     }
 
     fn capabilities_meta(&self) -> Option<Meta> {
@@ -545,22 +554,12 @@ impl AgentBackend for ClaudeBackend {
         Some(meta)
     }
 
-    async fn initialize(&self, req: InitializeRequest) -> acp::Result<InitializeResponse> {
-        let mut caps = self.capabilities();
-        if let Some(meta) = self.capabilities_meta() {
-            caps = caps.meta(meta);
-        }
-        Ok(InitializeResponse::new(req.protocol_version)
-            .agent_info(self.info())
-            .agent_capabilities(caps))
-    }
-
     async fn new_session(
         &self,
         req: NewSessionRequest,
         _cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
-        let handle = ClaudeSessionHandle::spawn(&self.config, req.cwd, None, &req.mcp_servers)?;
+        let handle = ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, &req.mcp_servers)?;
         let session_id = handle.session_id.clone();
         let effort = handle.effort.lock().await.clone();
         let ultracode = handle.ultracode.load(Ordering::Relaxed);
@@ -572,23 +571,25 @@ impl AgentBackend for ClaudeBackend {
             .config_options(claude_config_options(&effort, ultracode)))
     }
 
-    async fn load_session(
+    async fn resume_session(
         &self,
-        req: LoadSessionRequest,
+        req: ResumeSessionRequest,
         _cx: SessionContext,
-    ) -> acp::Result<LoadSessionResponse> {
+    ) -> acp::Result<ResumeSessionResponse> {
         let id = req.session_id.0.to_string();
         let handle = ClaudeSessionHandle::spawn(
             &self.config,
-            req.cwd,
+            req.cwd.0,
             Some(id.clone()),
             &req.mcp_servers,
         )?;
+        let effort = handle.effort.lock().await.clone();
+        let ultracode = handle.ultracode.load(Ordering::Relaxed);
         self.sessions.lock().await.insert(id, handle);
-        Ok(LoadSessionResponse::new())
+        Ok(ResumeSessionResponse::new().config_options(claude_config_options(&effort, ultracode)))
     }
 
-    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<StopReason> {
         let session_id = req.session_id.0.to_string();
         let session = self
             .sessions
@@ -617,12 +618,12 @@ impl AgentBackend for ClaudeBackend {
             return Err(err.into());
         }
 
-        completion_rx
-            .await
-            .map_err(|_| acp::Error::internal_error().data("claude turn completion channel closed"))?
+        completion_rx.await.map_err(|_| {
+            acp::Error::internal_error().data("claude turn completion channel closed")
+        })?
     }
 
-    async fn cancel(&self, notif: CancelNotification) -> acp::Result<()> {
+    async fn cancel(&self, notif: CancelSessionNotification) -> acp::Result<()> {
         let target_id = notif.session_id.0.to_string();
         let sessions = self.sessions.lock().await;
 
@@ -673,7 +674,7 @@ impl AgentBackend for ClaudeBackend {
 
         match req.config_id.0.as_ref() {
             "thought_level" => {
-                let Some(val) = req.value.as_value_id() else {
+                let SessionConfigOptionValue::Id { value: val } = &req.value else {
                     return Err(acp::Error::invalid_params()
                         .data("`thought_level` expects a select value id"));
                 };
@@ -694,7 +695,7 @@ impl AgentBackend for ClaudeBackend {
                 *session.effort.lock().await = level.to_owned();
             }
             "ultracode" => {
-                let Some(enabled) = req.value.as_bool() else {
+                let SessionConfigOptionValue::Boolean { value: enabled } = req.value else {
                     return Err(acp::Error::invalid_params()
                         .data("`ultracode` expects a boolean value (Claude-only)"));
                 };
@@ -708,6 +709,25 @@ impl AgentBackend for ClaudeBackend {
                 session.process.send_json(&ctrl)?;
                 session.ultracode.store(enabled, Ordering::Relaxed);
             }
+            "mode" => {
+                let SessionConfigOptionValue::Id { value: val } = &req.value else {
+                    return Err(
+                        acp::Error::invalid_params().data("`mode` expects a select value id")
+                    );
+                };
+                let mode: PermissionMode = val
+                    .0
+                    .parse()
+                    .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
+                let ctrl = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({
+                        "subtype": "set_permission_mode",
+                        "mode": permission_mode_to_claude(mode),
+                    }),
+                );
+                session.process.send_json(&ctrl).map_err(acp::Error::from)?;
+            }
             other => {
                 return Err(acp::Error::invalid_params()
                     .data(format!("unknown Claude config option `{other}`")));
@@ -717,7 +737,7 @@ impl AgentBackend for ClaudeBackend {
         let effort = session.effort.lock().await.clone();
         let ultracode = session.ultracode.load(Ordering::Relaxed);
         let options = claude_config_options(&effort, ultracode);
-        let _ = cx.send_config_options(SessionId::new(session_id), options.clone());
+        let _ = cx.send_config_options(&SessionId::new(session_id), options.clone());
         Ok(SetSessionConfigOptionResponse::new(options))
     }
 
@@ -758,39 +778,10 @@ impl AgentBackend for ClaudeBackend {
                 .data(format!("unsupported Claude extension method `{other}`"))),
         }
     }
-
-    async fn set_session_mode(
-        &self,
-        req: SetSessionModeRequest,
-    ) -> acp::Result<SetSessionModeResponse> {
-        let session_id = req.session_id.0.to_string();
-        let mode: PermissionMode = req
-            .mode_id
-            .0
-            .parse()
-            .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| CoreError::SessionNotFound(session_id))?;
-
-        let ctrl = build_control_request(
-            &Uuid::new_v4().to_string(),
-            json!({
-                "subtype": "set_permission_mode",
-                "mode": permission_mode_to_claude(mode),
-            }),
-        );
-        session.process.send_json(&ctrl).map_err(acp::Error::from)?;
-        Ok(SetSessionModeResponse::new())
-    }
 }
 
 /// Top-level Claude Code ACP agent component implementing [`ConnectTo<Client>`]
-/// for both ACP v1 and ACP v2 clients via [`DualProtocolAgent`].
+/// for ACP v2 clients via [`BackendAgent`].
 #[derive(Clone)]
 pub struct ClaudeAgent {
     config: ClaudeConfig,
@@ -839,8 +830,6 @@ impl ConnectTo<Client> for ClaudeAgent {
 
         let backend = Arc::new(ClaudeBackend::new(self.config));
         let _guard = Disconnect(backend.clone());
-        DualProtocolAgent::from_arc(backend)
-            .connect_to(client)
-            .await
+        BackendAgent::from_arc(backend).connect_to(client).await
     }
 }

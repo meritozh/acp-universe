@@ -1,7 +1,7 @@
 //! Pure Rust ACP adapter for OpenAI Codex via `codex app-server`.
 //!
 //! Spawns `codex app-server` over stdio (JSON-RPC 2.0) and translates between
-//! ACP v1 (`initialize`, `session/new`, `session/load`, `session/prompt`,
+//! ACP v2 (`initialize`, `session/new`, `session/resume`, `session/prompt`,
 //! `session/cancel`, `session/update`, `session/request_permission`) and Codex's
 //! native `thread/*`, `turn/*`, `item/*`, and approval RPCs.
 
@@ -14,17 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use acp_core::acp::{self, Client, ConnectTo};
+use acp_core::schema as v2;
 use acp_core::schema::{
-    AgentCapabilities, CancelNotification, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, McpCapabilities, Meta, NewSessionRequest,
-    NewSessionResponse, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionRequest, SessionId, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    AgentCapabilities, CancelSessionNotification, Implementation, McpCapabilities,
+    McpHttpCapabilities, McpStdioCapabilities, Meta, NewSessionRequest, NewSessionResponse,
+    PermissionOptionKind, PromptCapabilities, PromptEmbeddedContextCapabilities,
+    PromptImageCapabilities, PromptRequest, RequestPermissionRequest, RequestPermissionSubject,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOptionValue,
+    SessionId, SessionInfoUpdate, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCallContent, ToolCallId, ToolCallUpdate,
+    ToolKind,
 };
-use acp_core::schema_v2 as v2;
 use acp_core::{
-    AgentBackend, CoreError, DualProtocolAgent, HarnessConfig, HarnessHealth, HarnessKind,
+    AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
     interpret_permission_response, mcp_servers_to_codex_config, probe_harness,
     standard_permission_options,
@@ -88,7 +90,7 @@ struct ActiveTurn {
     turn_id: Option<String>,
     file_changes: HashMap<String, Value>,
     cx: SessionContext,
-    completion_tx: oneshot::Sender<acp::Result<PromptResponse>>,
+    completion_tx: oneshot::Sender<acp::Result<StopReason>>,
 }
 
 impl ActiveTurn {
@@ -206,14 +208,13 @@ impl AppServerHandle {
                     // A violation between prompts has no request to fail. Notify
                     // the ACP session even when the foreground turn is idle.
                     for (id, session) in disp_sessions.lock().await.iter() {
-                        use acp_core::schema::{SessionInfoUpdate, SessionUpdate};
                         let mut meta = Meta::new();
                         meta.insert(
                             "acpUniverse".into(),
                             json!({"postureViolation":strict::FOREIGN}),
                         );
                         let _ = session.cx.send_update(
-                            SessionId::new(id.clone()),
+                            &SessionId::new(id.clone()),
                             SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
                         );
                     }
@@ -537,7 +538,7 @@ async fn handle_server_notification(
                 return;
             }
             if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
-                let _ = cx.notify_foreground_running(SessionId::new(thread_id.to_owned()));
+                let _ = cx.notify_foreground_running(&SessionId::new(thread_id.to_owned()));
             }
         }
         "thread/goal/updated" => {
@@ -546,7 +547,7 @@ async fn handle_server_notification(
             {
                 let bg = codex_goal_to_background_work(goal);
                 let _ = cx.upsert_other_background_work(
-                    SessionId::new(thread_id.to_owned()),
+                    &SessionId::new(thread_id.to_owned()),
                     CODEX_PERSISTENT_GOAL_KIND,
                     bg,
                 );
@@ -555,7 +556,7 @@ async fn handle_server_notification(
         "thread/goal/cleared" => {
             if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
                 let _ = cx.upsert_other_background_work(
-                    SessionId::new(thread_id.to_owned()),
+                    &SessionId::new(thread_id.to_owned()),
                     CODEX_PERSISTENT_GOAL_KIND,
                     None,
                 );
@@ -565,14 +566,14 @@ async fn handle_server_notification(
             if let Some(delta) = params.get("delta").and_then(Value::as_str)
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let _ = cx.send_text_chunk(SessionId::new(thread_id), delta);
+                let _ = cx.send_text_chunk(&SessionId::new(thread_id), delta);
             }
         }
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str)
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let _ = cx.send_thought_chunk(SessionId::new(thread_id), delta);
+                let _ = cx.send_thought_chunk(&SessionId::new(thread_id), delta);
             }
         }
         "item/started" => {
@@ -580,7 +581,7 @@ async fn handle_server_notification(
                 && let Some(tool_call) = codex_item_to_tool_call(item)
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let _ = cx.send_tool_call(SessionId::new(thread_id), tool_call);
+                let _ = cx.send_tool_call_update(&SessionId::new(thread_id), tool_call);
             }
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
@@ -590,12 +591,9 @@ async fn handle_server_notification(
             ) && !delta.is_empty()
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let update = ToolCallUpdate::new(
-                    ToolCallId::new(item_id.to_owned()),
-                    ToolCallUpdateFields::new()
-                        .content(vec![ToolCallContent::from(delta.to_owned())]),
-                );
-                let _ = cx.send_tool_call_update(SessionId::new(thread_id), update);
+                let update = ToolCallUpdate::new(ToolCallId::new(item_id.to_owned()))
+                    .content(vec![ToolCallContent::from(delta.to_owned())]);
+                let _ = cx.send_tool_call_update(&SessionId::new(thread_id), update);
             }
         }
         "item/completed" => {
@@ -603,14 +601,14 @@ async fn handle_server_notification(
                 && let Some(update) = codex_item_completed_to_update(item)
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let _ = cx.send_tool_call_update(SessionId::new(thread_id), update);
+                let _ = cx.send_tool_call_update(&SessionId::new(thread_id), update);
             }
         }
         "turn/plan/updated" => {
             if let Some(plan) = codex_plan_to_acp(params)
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
             {
-                let _ = cx.send_plan(SessionId::new(thread_id), plan);
+                let _ = cx.send_plan(&SessionId::new(thread_id), plan);
             }
         }
         "turn/completed" => {
@@ -619,10 +617,10 @@ async fn handle_server_notification(
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
             let outcome = match status {
-                "completed" => Ok(PromptResponse::new(StopReason::EndTurn)),
-                "interrupted" => Ok(PromptResponse::new(StopReason::Cancelled)),
+                "completed" => Ok(StopReason::EndTurn),
+                "interrupted" => Ok(StopReason::Cancelled),
                 "failed" => Err(acp::Error::internal_error().data("codex turn failed")),
-                _ => Ok(PromptResponse::new(StopReason::EndTurn)),
+                _ => Ok(StopReason::EndTurn),
             };
             let completed = {
                 let mut turns = active_turns.lock().await;
@@ -644,7 +642,7 @@ async fn handle_server_notification(
                     "failed" => Some(v2::StopReason::Refusal),
                     _ => Some(v2::StopReason::EndTurn),
                 };
-                let _ = cx.notify_foreground_idle(SessionId::new(thread_id.to_owned()), v2_stop);
+                let _ = cx.notify_foreground_idle(&SessionId::new(thread_id.to_owned()), v2_stop);
             }
         }
         _ => {
@@ -693,14 +691,11 @@ async fn mcp_approval(
             "toolName": tool,
         }),
     )]);
-    let tool_call = ToolCallUpdate::new(
-        ToolCallId::new(format!("codex-elicitation-{id}")),
-        ToolCallUpdateFields::new()
-            .title(message.to_owned())
-            .kind(ToolKind::Other)
-            .raw_input(params.clone()),
-    )
-    .meta(meta);
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("codex-elicitation-{id}")))
+        .title(message.to_owned())
+        .kind(ToolKind::Other)
+        .raw_input(params.clone())
+        .meta(meta);
     let mut options = standard_permission_options();
     options.retain(|opt| {
         matches!(
@@ -710,9 +705,10 @@ async fn mcp_approval(
     });
     let req = RequestPermissionRequest::new(
         SessionId::new(thread.to_owned()),
-        tool_call,
+        message.to_owned(),
         options.clone(),
-    );
+    )
+    .subject(RequestPermissionSubject::from(tool_call));
     let response = cx.request_permission(req).await.ok()?;
     match interpret_permission_response(&response, &options) {
         PermissionDecision::AllowOnce => Some(json!({"action": "accept", "content": {}})),
@@ -864,18 +860,14 @@ async fn ask_client_permission(
         return PermissionDecision::RejectOnce;
     };
     let options = standard_permission_options();
-    let req = RequestPermissionRequest::new(
-        SessionId::new(thread_id.to_owned()),
-        ToolCallUpdate::new(
-            ToolCallId::new(item_id.to_owned()),
-            ToolCallUpdateFields::new()
-                .title(title)
-                .name(name.to_owned())
-                .kind(kind)
-                .raw_input(raw_input),
-        ),
-        options.clone(),
-    );
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(item_id.to_owned()))
+        .title(title.clone())
+        .name(name.to_owned())
+        .kind(kind)
+        .raw_input(raw_input);
+    let req =
+        RequestPermissionRequest::new(SessionId::new(thread_id.to_owned()), title, options.clone())
+            .subject(RequestPermissionSubject::from(tool_call));
     match cx.request_permission(req).await {
         Ok(resp) => interpret_permission_response(&resp, &options),
         Err(err) => {
@@ -888,7 +880,7 @@ async fn ask_client_permission(
 fn thread_start_params(base: &HarnessConfig, req: &NewSessionRequest) -> Value {
     let (approval_policy, sandbox) = permission_mode_to_codex(base.permission_mode);
     let mut params = json!({
-        "cwd": req.cwd.to_string_lossy(),
+        "cwd": req.cwd.0.to_string_lossy(),
         "approvalPolicy": approval_policy,
         "sandbox": sandbox,
         "serviceName": "acp-universe",
@@ -978,10 +970,19 @@ impl AgentBackend for CodexBackend {
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        AgentCapabilities::new()
-            .load_session(!self.config.strict_mcp_config)
-            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
-            .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
+        AgentCapabilities::new().session(
+            SessionCapabilities::new()
+                .prompt(
+                    PromptCapabilities::new()
+                        .image(PromptImageCapabilities::new())
+                        .embedded_context(PromptEmbeddedContextCapabilities::new()),
+                )
+                .mcp(
+                    McpCapabilities::new()
+                        .stdio(McpStdioCapabilities::new())
+                        .http(McpHttpCapabilities::new()),
+                ),
+        )
     }
 
     fn capabilities_meta(&self) -> Option<Meta> {
@@ -997,15 +998,10 @@ impl AgentBackend for CodexBackend {
         Some(meta)
     }
 
-    async fn initialize(&self, req: InitializeRequest) -> acp::Result<InitializeResponse> {
-        let _ = self.ensure_server().await?;
-        let mut caps = self.capabilities();
-        if let Some(meta) = self.capabilities_meta() {
-            caps = caps.meta(meta);
-        }
-        Ok(InitializeResponse::new(req.protocol_version)
-            .agent_info(self.info())
-            .agent_capabilities(caps))
+    async fn initialize(&self) -> acp::Result<()> {
+        // Eagerly spawn/validate the dedicated app-server so a missing or
+        // immediately-exiting binary fails the ACP handshake.
+        self.ensure_server().await.map(|_| ())
     }
 
     async fn new_session(
@@ -1058,7 +1054,7 @@ impl AgentBackend for CodexBackend {
         sessions.insert(
             thread_id.clone(),
             CodexSessionState {
-                cwd: req.cwd,
+                cwd: req.cwd.into_inner(),
                 permission_mode: self.config.base.permission_mode,
                 effort: initial_effort.clone(),
                 cx,
@@ -1069,11 +1065,11 @@ impl AgentBackend for CodexBackend {
             .config_options(codex_config_options(&initial_effort)))
     }
 
-    async fn load_session(
+    async fn resume_session(
         &self,
-        req: LoadSessionRequest,
+        req: ResumeSessionRequest,
         cx: SessionContext,
-    ) -> acp::Result<LoadSessionResponse> {
+    ) -> acp::Result<ResumeSessionResponse> {
         if self.config.strict_mcp_config {
             return Err(
                 acp::Error::invalid_params().data("strict MCP requires a fresh Codex thread")
@@ -1085,7 +1081,7 @@ impl AgentBackend for CodexBackend {
 
         let mut params = json!({
             "threadId": thread_id,
-            "cwd": req.cwd.to_string_lossy(),
+            "cwd": req.cwd.0.to_string_lossy(),
             "approvalPolicy": approval_policy,
             "sandbox": sandbox,
         });
@@ -1106,17 +1102,17 @@ impl AgentBackend for CodexBackend {
         server.sessions.lock().await.insert(
             thread_id,
             CodexSessionState {
-                cwd: req.cwd,
+                cwd: req.cwd.into_inner(),
                 permission_mode: self.config.base.permission_mode,
                 effort: initial_effort.clone(),
                 cx,
             },
         );
 
-        Ok(LoadSessionResponse::new().config_options(codex_config_options(&initial_effort)))
+        Ok(ResumeSessionResponse::new().config_options(codex_config_options(&initial_effort)))
     }
 
-    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<PromptResponse> {
+    async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<StopReason> {
         let server = self.ensure_server().await?;
         let thread_id = req.session_id.0.to_string();
 
@@ -1198,7 +1194,7 @@ impl AgentBackend for CodexBackend {
         })?
     }
 
-    async fn cancel(&self, notif: CancelNotification) -> acp::Result<()> {
+    async fn cancel(&self, notif: CancelSessionNotification) -> acp::Result<()> {
         let Some(server) = self.server.lock().await.clone() else {
             return Ok(());
         };
@@ -1212,25 +1208,6 @@ impl AgentBackend for CodexBackend {
         Ok(())
     }
 
-    async fn set_session_mode(
-        &self,
-        req: SetSessionModeRequest,
-    ) -> acp::Result<SetSessionModeResponse> {
-        let server = self.ensure_server().await?;
-        let mode: PermissionMode = req
-            .mode_id
-            .0
-            .parse()
-            .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
-        let thread_id = req.session_id.0.to_string();
-        if let Some(session) = server.sessions.lock().await.get_mut(&thread_id) {
-            session.permission_mode = mode;
-            Ok(SetSessionModeResponse::new())
-        } else {
-            Err(CoreError::SessionNotFound(thread_id).into())
-        }
-    }
-
     async fn set_config_option(
         &self,
         req: SetSessionConfigOptionRequest,
@@ -1241,7 +1218,7 @@ impl AgentBackend for CodexBackend {
 
         match req.config_id.0.as_ref() {
             "thought_level" => {
-                let Some(val) = req.value.as_value_id() else {
+                let SessionConfigOptionValue::Id { value: val } = &req.value else {
                     return Err(acp::Error::invalid_params()
                         .data("`thought_level` expects a select value id"));
                 };
@@ -1258,7 +1235,27 @@ impl AgentBackend for CodexBackend {
                 session.effort = level.to_owned();
                 let options = codex_config_options(level);
                 drop(sessions);
-                let _ = cx.send_config_options(SessionId::new(thread_id), options.clone());
+                let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
+                Ok(SetSessionConfigOptionResponse::new(options))
+            }
+            "mode" => {
+                let SessionConfigOptionValue::Id { value: val } = &req.value else {
+                    return Err(
+                        acp::Error::invalid_params().data("`mode` expects a select value id")
+                    );
+                };
+                let mode: PermissionMode = val
+                    .0
+                    .parse()
+                    .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
+                let mut sessions = server.sessions.lock().await;
+                let Some(session) = sessions.get_mut(&thread_id) else {
+                    return Err(CoreError::SessionNotFound(thread_id).into());
+                };
+                session.permission_mode = mode;
+                let options = codex_config_options(&session.effort);
+                drop(sessions);
+                let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
                 Ok(SetSessionConfigOptionResponse::new(options))
             }
             other => Err(acp::Error::invalid_params().data(format!(
@@ -1300,7 +1297,7 @@ impl AgentBackend for CodexBackend {
                 if let Some(goal) = resp.get("goal") {
                     let bg = codex_goal_to_background_work(goal);
                     let _ = cx.upsert_other_background_work(
-                        SessionId::new(thread_id),
+                        &SessionId::new(thread_id),
                         CODEX_PERSISTENT_GOAL_KIND,
                         bg,
                     );
@@ -1323,7 +1320,7 @@ impl AgentBackend for CodexBackend {
                     )
                     .await?;
                 let _ = cx.upsert_other_background_work(
-                    SessionId::new(thread_id),
+                    &SessionId::new(thread_id),
                     CODEX_PERSISTENT_GOAL_KIND,
                     None,
                 );
@@ -1336,7 +1333,7 @@ impl AgentBackend for CodexBackend {
 }
 
 /// Top-level Codex ACP agent component implementing [`ConnectTo<Client>`]
-/// for both ACP v1 and ACP v2 clients via [`DualProtocolAgent`].
+/// for ACP v2 clients via [`BackendAgent`].
 #[derive(Clone)]
 pub struct CodexAgent {
     config: CodexConfig,
@@ -1385,9 +1382,7 @@ impl ConnectTo<Client> for CodexAgent {
 
         let backend = Arc::new(CodexBackend::new(self.config));
         let _guard = Disconnect(backend.clone());
-        DualProtocolAgent::from_arc(backend)
-            .connect_to(client)
-            .await
+        BackendAgent::from_arc(backend).connect_to(client).await
     }
 }
 
@@ -1401,7 +1396,7 @@ mod tests {
         let config = HarnessConfig::new().with_binary("/no/such/codex");
         let backend = CodexBackend::new(config.into());
         backend
-            .cancel(CancelNotification::new(SessionId::new("unknown")))
+            .cancel(CancelSessionNotification::new(SessionId::new("unknown")))
             .await
             .unwrap();
         assert!(backend.server.lock().await.is_none());

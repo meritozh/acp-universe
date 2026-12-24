@@ -11,17 +11,31 @@ use crate::acp::{
     self, Agent, Channel, Client, ConnectTo, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame,
 };
 use crate::error::{CoreError, Result};
-use crate::schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio};
+use crate::schema::{
+    EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio, OtherMcpServer,
+};
 
-/// Extract the logical `name` of an ACP [`McpServer`].
+/// Extract the logical `name` of an ACP v2 [`McpServer`].
 #[must_use]
 pub fn mcp_server_name(server: &McpServer) -> Option<&str> {
     match server {
         McpServer::Stdio(s) => Some(&s.name),
         McpServer::Http(h) => Some(&h.name),
-        McpServer::Sse(s) => Some(&s.name),
+        McpServer::Other(o) => o
+            .fields
+            .get("name")
+            .and_then(Value::as_str)
+            .or(Some(o.type_.as_str())),
         _ => None,
     }
+}
+
+/// Build an `McpServer::Other` carrying an unsupported/legacy transport (e.g. SSE).
+fn other_server(kind: &str, name: &str, mut fields: Map<String, Value>) -> McpServer {
+    fields.insert("type".to_owned(), Value::String(kind.to_owned()));
+    fields.insert("name".to_owned(), Value::String(name.to_owned()));
+    serde_json::from_value(Value::Object(fields))
+        .unwrap_or_else(|_| McpServer::Other(OtherMcpServer::new(kind, Default::default())))
 }
 
 /// Parse MCP server definitions from either a JSON file path or an inline JSON string.
@@ -42,7 +56,9 @@ pub fn parse_mcp_servers(input_or_path: &str) -> Result<Vec<McpServer>> {
     }
 
     let obj = value.as_object().ok_or_else(|| {
-        CoreError::Protocol("MCP config must be a JSON array or {\"mcpServers\": {...}} object".into())
+        CoreError::Protocol(
+            "MCP config must be a JSON array or {\"mcpServers\": {...}} object".into(),
+        )
     })?;
 
     let map = obj
@@ -63,24 +79,24 @@ pub fn parse_mcp_servers(input_or_path: &str) -> Result<Vec<McpServer>> {
 
         match transport {
             "http" | "streamable-http" => {
-                let url = spec_obj
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| CoreError::Protocol(format!("MCP HTTP server `{name}` missing `url`")))?;
+                let url = spec_obj.get("url").and_then(Value::as_str).ok_or_else(|| {
+                    CoreError::Protocol(format!("MCP HTTP server `{name}` missing `url`"))
+                })?;
                 let headers = parse_headers(spec_obj.get("headers"));
                 servers.push(McpServer::Http(
                     McpServerHttp::new(name.clone(), url.to_owned()).headers(headers),
                 ));
             }
             "sse" => {
-                let url = spec_obj
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| CoreError::Protocol(format!("MCP SSE server `{name}` missing `url`")))?;
-                let headers = parse_headers(spec_obj.get("headers"));
-                servers.push(McpServer::Sse(
-                    McpServerSse::new(name.clone(), url.to_owned()).headers(headers),
-                ));
+                let url = spec_obj.get("url").and_then(Value::as_str).ok_or_else(|| {
+                    CoreError::Protocol(format!("MCP SSE server `{name}` missing `url`"))
+                })?;
+                let mut fields = Map::new();
+                fields.insert("url".to_owned(), Value::String(url.to_owned()));
+                if let Some(headers) = spec_obj.get("headers") {
+                    fields.insert("headers".to_owned(), headers.clone());
+                }
+                servers.push(other_server("sse", name, fields));
             }
             _ => {
                 let command = spec_obj
@@ -100,7 +116,9 @@ pub fn parse_mcp_servers(input_or_path: &str) -> Result<Vec<McpServer>> {
                     .unwrap_or_default();
                 let env = parse_env_vars(spec_obj.get("env"));
                 servers.push(McpServer::Stdio(
-                    McpServerStdio::new(name.clone(), command).args(args).env(env),
+                    McpServerStdio::new(name.clone(), command)
+                        .args(args)
+                        .env(env),
                 ));
             }
         }
@@ -177,7 +195,7 @@ pub fn mcp_servers_to_claude_json(
                     .collect();
                 let mut entry = json!({
                     "type": "stdio",
-                    "command": s.command.to_string_lossy(),
+                    "command": s.command.0.to_string_lossy(),
                     "args": s.args,
                 });
                 if !env.is_empty() {
@@ -200,20 +218,21 @@ pub fn mcp_servers_to_claude_json(
                 }
                 map.insert(h.name.clone(), entry);
             }
-            McpServer::Sse(s) => {
-                let headers: Map<String, Value> = s
-                    .headers
-                    .iter()
-                    .map(|hdr| (hdr.name.clone(), Value::String(hdr.value.clone())))
-                    .collect();
-                let mut entry = json!({
-                    "type": "sse",
-                    "url": s.url,
-                });
-                if !headers.is_empty() {
-                    entry["headers"] = Value::Object(headers);
+            McpServer::Other(o) => {
+                // Preserve legacy/unknown transports (e.g. SSE) verbatim for the CLI.
+                let mut entry = Value::Object(
+                    o.fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Map<_, _>>(),
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("type".to_owned(), Value::String(o.type_.clone()));
+                    obj.remove("name");
                 }
-                map.insert(s.name.clone(), entry);
+                if let Some(name) = o.fields.get("name").and_then(Value::as_str) {
+                    map.insert(name.to_owned(), entry);
+                }
             }
             _ => {}
         }
@@ -243,7 +262,7 @@ pub fn mcp_servers_to_codex_config(servers: &[McpServer]) -> Option<Value> {
                     .map(|e| (e.name.clone(), Value::String(e.value.clone())))
                     .collect();
                 let mut entry = json!({
-                    "command": s.command.to_string_lossy(),
+                    "command": s.command.0.to_string_lossy(),
                     "args": s.args,
                 });
                 if !env.is_empty() {
@@ -265,19 +284,17 @@ pub fn mcp_servers_to_codex_config(servers: &[McpServer]) -> Option<Value> {
                 }
                 map.insert(h.name.clone(), entry);
             }
-            McpServer::Sse(s) => {
-                let headers: Map<String, Value> = s
-                    .headers
-                    .iter()
-                    .map(|hdr| (hdr.name.clone(), Value::String(hdr.value.clone())))
-                    .collect();
-                let mut entry = json!({
-                    "url": s.url,
-                });
-                if !headers.is_empty() {
-                    entry["http_headers"] = Value::Object(headers);
+            McpServer::Other(o) => {
+                // Legacy SSE / unknown transports: map URL + headers to Codex shape.
+                let name = o.fields.get("name").and_then(Value::as_str);
+                let url = o.fields.get("url").and_then(Value::as_str);
+                if let (Some(name), Some(url)) = (name, url) {
+                    let mut entry = json!({ "url": url });
+                    if let Some(headers) = o.fields.get("headers") {
+                        entry["http_headers"] = headers.clone();
+                    }
+                    map.insert(name.to_owned(), entry);
                 }
-                map.insert(s.name.clone(), entry);
             }
             _ => {}
         }

@@ -296,13 +296,17 @@ impl ReplayAgent {
 
 struct RecordedTurn {
     method: String,
-    outgoing: Vec<RawJsonRpcMessage>,
-    response: Option<RawJsonRpcResponse>,
+    request_id: RawJsonRpcId,
+    /// All agent→client frames that followed the request, in recorded order
+    /// (responses, notifications, and agent→client requests). Keeping the order
+    /// matters for ACP v2, where the `session/prompt` acceptance response is sent
+    /// before the terminal `state_update(idle)` notification.
+    frames: Vec<RawJsonRpcMessage>,
 }
 
 fn build_replay_turns(records: &[TrafficRecord]) -> VecDeque<RecordedTurn> {
     let mut turns: VecDeque<RecordedTurn> = VecDeque::new();
-    let mut current: Option<(String, RawJsonRpcId, Vec<RawJsonRpcMessage>)> = None;
+    let mut current: Option<RecordedTurn> = None;
 
     for rec in records {
         let Ok(msg) = serde_json::from_value::<RawJsonRpcMessage>(rec.message.clone()) else {
@@ -311,45 +315,28 @@ fn build_replay_turns(records: &[TrafficRecord]) -> VecDeque<RecordedTurn> {
 
         match (rec.dir, msg) {
             (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Request(req)) => {
-                if let Some((method, _id, outgoing)) = current.take() {
-                    turns.push_back(RecordedTurn {
-                        method,
-                        outgoing,
-                        response: None,
-                    });
+                if let Some(turn) = current.take() {
+                    turns.push_back(turn);
                 }
-                current = Some((req.method.to_string(), req.id, Vec::new()));
+                current = Some(RecordedTurn {
+                    method: req.method.to_string(),
+                    request_id: req.id.clone(),
+                    frames: Vec::new(),
+                });
             }
-            (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Notification(_))
-            | (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Response(_)) => {}
-            (TrafficDirection::AgentToClient, RawJsonRpcMessage::Response(resp)) => {
-                if let Some((method, expected_id, outgoing)) = current.take() {
-                    if *resp.id() == expected_id {
-                        turns.push_back(RecordedTurn {
-                            method,
-                            outgoing,
-                            response: Some(resp),
-                        });
-                    } else {
-                        // Response for an out-of-order request; keep current turn open.
-                        current = Some((method, expected_id, outgoing));
-                    }
+            (TrafficDirection::AgentToClient, msg) => {
+                if let Some(turn) = current.as_mut() {
+                    turn.frames.push(msg);
                 }
             }
-            (TrafficDirection::AgentToClient, other) => {
-                if let Some((_, _, outgoing)) = current.as_mut() {
-                    outgoing.push(other);
-                }
-            }
+            // Client→agent notifications/responses (e.g. `$/cancel_request`,
+            // permission replies) do not start a new turn.
+            _ => {}
         }
     }
 
-    if let Some((method, _id, outgoing)) = current.take() {
-        turns.push_back(RecordedTurn {
-            method,
-            outgoing,
-            response: None,
-        });
+    if let Some(turn) = current.take() {
+        turns.push_back(turn);
     }
 
     turns
@@ -357,10 +344,9 @@ fn build_replay_turns(records: &[TrafficRecord]) -> VecDeque<RecordedTurn> {
 
 fn rewrite_response_id(resp: RawJsonRpcResponse, new_id: RawJsonRpcId) -> RawJsonRpcResponse {
     match resp {
-        RawJsonRpcResponse::Result { result, .. } => RawJsonRpcResponse::Result {
-            id: new_id,
-            result,
-        },
+        RawJsonRpcResponse::Result { result, .. } => {
+            RawJsonRpcResponse::Result { id: new_id, result }
+        }
         RawJsonRpcResponse::Error { error, .. } => RawJsonRpcResponse::Error { id: new_id, error },
     }
 }
@@ -384,41 +370,49 @@ impl ConnectTo<Client> for ReplayAgent {
                         if let Some(idx) = pos
                             && let Some(turn) = turns.remove(idx)
                         {
-                            debug!(method, outgoing = turn.outgoing.len(), "replaying ACP turn");
-                            for out in turn.outgoing {
+                            debug!(method, frames = turn.frames.len(), "replaying ACP turn");
+                            for out in turn.frames {
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
                                 }
-                                let is_agent_request =
-                                    matches!(out, RawJsonRpcMessage::Request(_));
-                                if tx.unbounded_send(TransportFrame::Single(out)).is_err() {
-                                    return;
-                                }
-                                if is_agent_request {
-                                    // Consume the live client's response to the replayed agent request
-                                    // (e.g. `session/request_permission`) before continuing.
-                                    while let Some(reply_frame) = rx.next().await {
-                                        if matches!(
-                                            reply_frame,
-                                            TransportFrame::Single(RawJsonRpcMessage::Response(_))
-                                        ) {
-                                            break;
+                                match out {
+                                    RawJsonRpcMessage::Response(resp)
+                                        if resp.id() == &turn.request_id =>
+                                    {
+                                        // Rewrite the main response id to the live request id.
+                                        let rewritten = rewrite_response_id(resp, req.id.clone());
+                                        if tx
+                                            .unbounded_send(TransportFrame::Single(
+                                                RawJsonRpcMessage::Response(rewritten),
+                                            ))
+                                            .is_err()
+                                        {
+                                            return;
                                         }
                                     }
-                                }
-                            }
-                            if let Some(resp) = turn.response {
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                let rewritten = rewrite_response_id(resp, req.id);
-                                if tx
-                                    .unbounded_send(TransportFrame::Single(
-                                        RawJsonRpcMessage::Response(rewritten),
-                                    ))
-                                    .is_err()
-                                {
-                                    return;
+                                    RawJsonRpcMessage::Request(_) => {
+                                        // Agent→client request (e.g. permission): deliver it and
+                                        // consume the live client's response before continuing.
+                                        if tx.unbounded_send(TransportFrame::Single(out)).is_err() {
+                                            return;
+                                        }
+                                        while let Some(reply_frame) = rx.next().await {
+                                            if matches!(
+                                                reply_frame,
+                                                TransportFrame::Single(
+                                                    RawJsonRpcMessage::Response(_)
+                                                )
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    other => {
+                                        if tx.unbounded_send(TransportFrame::Single(other)).is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         } else {

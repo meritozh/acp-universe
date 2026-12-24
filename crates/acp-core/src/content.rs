@@ -1,6 +1,6 @@
 use crate::schema::{ContentBlock, EmbeddedResourceResource};
 
-/// Flatten ACP `ContentBlock` items into a plain-text prompt string while
+/// Flatten ACP v2 `ContentBlock` items into a plain-text prompt string while
 /// preserving resource URIs and embedded resource contents.
 #[must_use]
 pub fn flatten_content_blocks(blocks: &[ContentBlock]) -> String {
@@ -17,10 +17,7 @@ pub fn flatten_content_blocks(blocks: &[ContentBlock]) -> String {
             }
             ContentBlock::Resource(embedded) => match &embedded.resource {
                 EmbeddedResourceResource::TextResourceContents(text_res) => {
-                    parts.push(format!(
-                        "[File: {}]\n{}",
-                        text_res.uri, text_res.text
-                    ));
+                    parts.push(format!("[File: {}]\n{}", text_res.uri, text_res.text));
                 }
                 EmbeddedResourceResource::BlobResourceContents(blob_res) => {
                     parts.push(format!(

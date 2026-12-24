@@ -1,12 +1,11 @@
 //! Claude Code `stream-json` NDJSON protocol builders and translators.
 
+use acp_core::schema as v2;
 use acp_core::schema::{
-    ContentBlock, Meta, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, StopReason,
-    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    ContentBlock, Meta, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, StopReason, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use acp_core::schema_v2 as v2;
 use acp_core::{HarnessConfig, PermissionMode, flatten_content_blocks};
 use serde_json::{Map, Value, json};
 
@@ -198,24 +197,26 @@ pub fn build_control_request(request_id: &str, request: Value) -> Value {
     })
 }
 
-/// Build an ACP `ToolCall` from a Claude `tool_use` content block.
+/// Build an ACP v2 `ToolCallUpdate` from a Claude `tool_use` content block.
 #[must_use]
-pub fn claude_tool_use_to_acp(block: &Value) -> Option<ToolCall> {
+pub fn claude_tool_use_to_acp(block: &Value) -> Option<ToolCallUpdate> {
     let id = block.get("id")?.as_str()?;
     let name = block.get("name")?.as_str()?;
     let input = block.get("input").cloned();
     let title = format_tool_title(name, input.as_ref());
 
-    Some(
-        ToolCall::new(ToolCallId::new(id.to_owned()), title)
-            .name(name.to_owned())
-            .kind(infer_tool_kind(name))
-            .status(ToolCallStatus::InProgress)
-            .raw_input(input),
-    )
+    let mut update = ToolCallUpdate::new(ToolCallId::new(id.to_owned()))
+        .title(title)
+        .name(name.to_owned())
+        .kind(infer_tool_kind(name))
+        .status(ToolCallStatus::InProgress);
+    if let Some(raw_input) = input {
+        update = update.raw_input(raw_input);
+    }
+    Some(update)
 }
 
-/// Build an ACP `ToolCallUpdate` from a Claude `tool_result` content block.
+/// Build an ACP v2 `ToolCallUpdate` from a Claude `tool_result` content block.
 #[must_use]
 pub fn claude_tool_result_to_acp(block: &Value) -> Option<ToolCallUpdate> {
     let tool_use_id = block.get("tool_use_id")?.as_str()?;
@@ -229,20 +230,17 @@ pub fn claude_tool_result_to_acp(block: &Value) -> Option<ToolCallUpdate> {
         ToolCallStatus::Completed
     };
 
-    let mut fields = ToolCallUpdateFields::new()
+    let mut update = ToolCallUpdate::new(ToolCallId::new(tool_use_id.to_owned()))
         .status(status)
         .raw_output(block.clone());
 
     if let Some(content_text) = extract_tool_result_text(block.get("content"))
         && !content_text.is_empty()
     {
-        fields = fields.content(vec![ToolCallContent::from(content_text)]);
+        update = update.content(vec![ToolCallContent::from(content_text)]);
     }
 
-    Some(ToolCallUpdate::new(
-        ToolCallId::new(tool_use_id.to_owned()),
-        fields,
-    ))
+    Some(update)
 }
 
 fn extract_tool_result_text(value: Option<&Value>) -> Option<String> {
@@ -321,13 +319,13 @@ pub fn claude_config_options(effort: &str, ultracode: bool) -> Vec<SessionConfig
 }
 
 /// Translated representation of a Claude Dynamic Workflow / Task progress event
-/// mapped strictly to standard ACP primitives (`ToolCallUpdate`, `Plan`, `SubagentUpdate`,
-/// and `BackgroundWork`).
+/// mapped strictly to standard ACP v2 primitives (`ToolCallUpdate`, `PlanEntry`,
+/// `SubagentUpdate`, and `BackgroundWork`).
 pub struct WorkflowEventTranslation {
     pub workflow_tool_id: Option<String>,
     pub workflow_active: bool,
     pub tool_update: Option<ToolCallUpdate>,
-    pub plan: Option<Plan>,
+    pub plan: Option<Vec<PlanEntry>>,
     pub subagent_updates: Vec<(String, v2::SubagentUpdate, bool)>,
 }
 
@@ -356,14 +354,15 @@ pub fn translate_workflow_event(event: &Value) -> Option<WorkflowEventTranslatio
         return None;
     }
 
-    let status_str = event
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or(if subtype == "workflow_completed" {
-            "completed"
-        } else {
-            "running"
-        });
+    let status_str =
+        event
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if subtype == "workflow_completed" {
+                "completed"
+            } else {
+                "running"
+            });
     let is_terminal = matches!(
         status_str,
         "completed" | "failed" | "stopped" | "cancelled" | "done" | "error"
@@ -459,8 +458,7 @@ pub fn translate_workflow_event(event: &Value) -> Option<WorkflowEventTranslatio
         let sub = v2::SubagentUpdate::new(v2::SessionId::new(task_id.to_owned()))
             .title(title.to_owned())
             .capabilities(
-                v2::SubagentSessionCapabilities::new()
-                    .cancel(v2::SessionCancelCapabilities::new()),
+                v2::SubagentSessionCapabilities::new().cancel(v2::SessionCancelCapabilities::new()),
             )
             .state(state);
         subagent_updates.push((task_id.to_owned(), sub, active));
@@ -489,19 +487,16 @@ pub fn translate_workflow_event(event: &Value) -> Option<WorkflowEventTranslatio
             "failed" | "error" | "stopped" | "cancelled" => ToolCallStatus::Failed,
             _ => ToolCallStatus::InProgress,
         };
-        ToolCallUpdate::new(
-            ToolCallId::new(wf_id.clone()),
-            ToolCallUpdateFields::new()
-                .title(title)
-                .name("dynamic_workflow".to_owned())
-                .kind(ToolKind::Think)
-                .status(tc_status)
-                .raw_output(event.clone()),
-        )
-        .meta(meta_map)
+        ToolCallUpdate::new(ToolCallId::new(wf_id.clone()))
+            .title(title)
+            .name("dynamic_workflow".to_owned())
+            .kind(ToolKind::Think)
+            .status(tc_status)
+            .raw_output(event.clone())
+            .meta(meta_map)
     });
 
-    let plan = (!plan_entries.is_empty()).then(|| Plan::new(plan_entries));
+    let plan = (!plan_entries.is_empty()).then_some(plan_entries);
 
     Some(WorkflowEventTranslation {
         workflow_tool_id: workflow_id,
@@ -594,9 +589,9 @@ mod tests {
         assert!(translated.subagent_updates[0].2);
         assert!(!translated.subagent_updates[1].2);
         let plan = translated.plan.expect("expected plan");
-        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.len(), 2);
         let tc = translated.tool_update.expect("expected tool_update");
-        assert!(tc.meta.unwrap().contains_key("anthropic/workflow"));
+        assert!(tc.meta.value().unwrap().contains_key("anthropic/workflow"));
     }
 
     #[test]
@@ -616,8 +611,11 @@ mod tests {
             "input": { "command": "ls -la" }
         });
         let call = claude_tool_use_to_acp(&tool_use).expect("expected tool call");
-        assert_eq!(call.kind, ToolKind::Execute);
-        assert_eq!(call.title, "Bash: `ls -la`");
+        assert_eq!(call.kind.value(), Some(&ToolKind::Execute));
+        assert_eq!(
+            call.title.value().map(String::as_str),
+            Some("Bash: `ls -la`")
+        );
 
         let tool_result = json!({
             "type": "tool_result",
@@ -626,6 +624,6 @@ mod tests {
             "is_error": false
         });
         let update = claude_tool_result_to_acp(&tool_result).expect("expected update");
-        assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(update.status.value(), Some(&ToolCallStatus::Completed));
     }
 }

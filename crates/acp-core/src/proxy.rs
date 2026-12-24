@@ -45,6 +45,12 @@ impl NativeAcpBridge {
         &self.agent_config
     }
 
+    /// Clone the optional raw line observer.
+    #[must_use]
+    pub fn observer(&self) -> Option<LineObserver> {
+        self.observer.clone()
+    }
+
     /// Which harness this bridge wraps.
     #[must_use]
     pub const fn kind(&self) -> HarnessKind {
@@ -53,10 +59,7 @@ impl NativeAcpBridge {
 
     /// Helper to apply common `HarnessConfig` env vars & extra args to an `AcpAgentConfig`.
     #[must_use]
-    pub fn apply_common_config(
-        mut base: AcpAgentConfig,
-        config: &HarnessConfig,
-    ) -> AcpAgentConfig {
+    pub fn apply_common_config(mut base: AcpAgentConfig, config: &HarnessConfig) -> AcpAgentConfig {
         if !config.extra_args.is_empty() {
             base = base.args(config.extra_args.iter().cloned());
         }

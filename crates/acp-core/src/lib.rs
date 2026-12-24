@@ -1,22 +1,26 @@
-//! Core ACP abstractions, process helpers, permission policies, JSONL traffic
-//! recording/replay, MCP server injection, and ACP v1/v2 server glue shared
+//! Core ACP v2 abstractions, process helpers, permission policies, JSONL traffic
+//! recording/replay, MCP server injection, and the native v2 server glue shared
 //! across all harness crates in `acp-universe`.
+//!
+//! The canonical protocol schema is ACP v2 (`agent_client_protocol::v2::schema`),
+//! re-exported here as [`schema`]. ACP v1 is only used internally by the native
+//! v1 harness adapters for upstream CLIs that have not shipped v2 yet.
 
 pub use agent_client_protocol as acp;
-pub use agent_client_protocol::v1::schema;
 pub use agent_client_protocol::v2 as acp_v2;
-pub use agent_client_protocol::v2::schema as schema_v2;
+pub use agent_client_protocol::v2::schema;
 
 pub mod content;
 pub mod error;
 pub mod harness;
 pub mod mcp;
+pub mod native_v1;
 pub mod permission;
 pub mod process;
 pub mod proxy;
 pub mod recorder;
 pub mod server;
-pub mod v2_support;
+pub mod tracker;
 
 pub use content::flatten_content_blocks;
 pub use error::{CoreError, Result};
@@ -28,6 +32,7 @@ pub use mcp::{
 pub use permission::{
     AutoApprovePolicy, AutoRejectPolicy, PermissionDecision, PermissionPolicy, RuleBasedPolicy,
     interpret_permission_response, select_by_kind, standard_permission_options,
+    tool_subject_update,
 };
 pub use process::{JsonLinesProcess, probe_harness, probe_version, resolve_binary};
 pub use proxy::{LineObserver, NativeAcpBridge};
@@ -36,8 +41,4 @@ pub use recorder::{
     TrafficSink, load_jsonl_records,
 };
 pub use server::{AgentBackend, BackendAgent, SessionContext, serve_stdio};
-pub use v2_support::{
-    BackendAgentV2, BackgroundWorkTracker, DualProtocolAgent, ForegroundState, SessionWorkSnapshot,
-    permission_req_v1_to_v2, permission_req_v2_to_v1, permission_resp_v1_to_v2,
-    permission_resp_v2_to_v1,
-};
+pub use tracker::{BackgroundWorkTracker, ForegroundState, SessionWorkSnapshot};
