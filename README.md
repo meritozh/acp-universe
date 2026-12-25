@@ -15,6 +15,7 @@ All external surfaces (the stdio server and the router SDK) speak ACP v2 only. V
 | [`crates/acp-antigravity`](crates/acp-antigravity) | **Google Antigravity** | v2 front over `agy acp --process-per-session` via the internal v1 adapter |
 | [`crates/acp-grok`](crates/acp-grok) | **xAI Grok Build** | v2 front over `grok agent stdio` (`_x.ai/*` extension helpers) via the internal v1 adapter |
 | [`crates/acp-router`](crates/acp-router) | Multi-Harness Facade | `UniverseAgent`, `HarnessRegistry`, `MiddlewareOptions`, and the v2 `UniverseClient` / `ClientEvent` / `one_shot_prompt` |
+| [`crates/acp-panel`](crates/acp-panel) | GUI hosts | Single-conversation worker with optional Claude and Codex adapters, permission cards and watch snapshots |
 | [`crates/acp-cli`](crates/acp-cli) | CLI Binary (`acp-universe`) | `doctor`, `serve`, `replay`, `handshake`, `run` |
 
 ## Quick Start
@@ -142,3 +143,25 @@ The workspace tests exercise the following behavior with mock subprocesses.
   `login` and `logout` are available together when supported by the upstream.
   Login-only upstream methods appear in `capabilities._meta["acpUniverse/upstreamAuthMethods"]`
   for discovery. Authenticate those agents through their own CLI.
+
+## Embedding a panel
+
+Implement `acp_panel::PanelHost` to supply client identity, a working directory
+and session resources. Return a guard and MCP servers from `open_session`.
+The worker drops the guard on switch, failed setup, disconnect or shutdown.
+Use `begin_turn` and `end_turn` for temporary control. Keep hooks short and
+avoid calling back into the handle while a hook runs.
+
+Pass the host and ordered agent specs to `Handle::new`. The first ID is selected.
+The `claude` and `codex` helpers pass the resolved CLI path and working directory
+to your config factory. Disable default features for a custom-only host using
+`AgentSpec::new` or `AgentSpec::custom`.
+
+Publish `subscribe()` snapshots to the UI and forward `send`, `select`, `respond`
+and `stop` to the handle. Stop preserves a responsive session. Switching agents
+clears the transcript. Call `shutdown` on quit and `remount` before reusing that
+handle. Automatic approval is off by default. Check the agent, server, source
+and tool from `mcp_tool` against host policy before allowing a once-only choice.
+
+The optional [nsh components](packages/acp-panel) consume the same snapshots.
+The [harness](packages/acp-panel-harness) uses an in-memory bridge and needs no CLI credentials.

@@ -8,6 +8,7 @@ members = [
     "crates/acp-grok",
     "crates/acp-router",
     "crates/acp-cli",
+    "crates/acp-panel",
 ]
 
 [workspace.package]
@@ -35,3 +36,4 @@ acp-claude = { path = "crates/acp-claude" }
 acp-antigravity = { path = "crates/acp-antigravity" }
 acp-grok = { path = "crates/acp-grok" }
 acp-router = { path = "crates/acp-router" }
+acp-panel = { path = "crates/acp-panel" }

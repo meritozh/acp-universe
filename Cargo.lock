@@ -79,6 +79,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "acp-panel"
+version = "0.1.0"
+dependencies = [
+ "acp-claude",
+ "acp-codex",
+ "acp-core",
+ "agent-client-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "acp-router"
 version = "0.1.0"
 dependencies = [
