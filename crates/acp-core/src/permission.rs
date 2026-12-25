@@ -4,9 +4,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::schema::{
-    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
+    CancelledPermissionOutcome, PermissionOption, PermissionOptionId, PermissionOptionKind,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, ToolCallUpdate, ToolKind,
 };
+
+/// Extract the tool-call update from a v2 permission request, if it carries a tool subject.
+#[must_use]
+pub fn tool_subject_update(request: &RequestPermissionRequest) -> Option<&ToolCallUpdate> {
+    match &request.subject {
+        Some(crate::schema::RequestPermissionSubject::ToolCall(subject)) => {
+            Some(&subject.tool_call)
+        }
+        _ => None,
+    }
+}
 
 /// Standard set of four permission options presented by translated ACP adapters.
 #[must_use]
@@ -52,12 +64,12 @@ pub fn interpret_permission_response(
     offered: &[PermissionOption],
 ) -> PermissionDecision {
     match &response.outcome {
-        RequestPermissionOutcome::Cancelled => PermissionDecision::Cancelled,
+        RequestPermissionOutcome::Cancelled(_) => PermissionDecision::Cancelled,
         RequestPermissionOutcome::Selected(selected) => {
             match offered
                 .iter()
                 .find(|opt| opt.option_id == selected.option_id)
-                .map(|opt| opt.kind)
+                .map(|opt| opt.kind.clone())
             {
                 Some(PermissionOptionKind::AllowOnce) => PermissionDecision::AllowOnce,
                 Some(PermissionOptionKind::AllowAlways) => PermissionDecision::AllowAlways,
@@ -95,7 +107,9 @@ pub fn select_by_kind(
             ));
         }
     }
-    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled(
+        CancelledPermissionOutcome::new(),
+    ))
 }
 
 /// Always approve permission requests (preferring `AllowOnce` over `AllowAlways`).
@@ -184,17 +198,30 @@ impl RuleBasedPolicy {
 #[async_trait]
 impl PermissionPolicy for RuleBasedPolicy {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
-        if let Some(name) = &request.tool_call.fields.name {
-            if self.denied_names.contains(name) {
-                return select_by_kind(
-                    request,
-                    &[
-                        PermissionOptionKind::RejectOnce,
-                        PermissionOptionKind::RejectAlways,
-                    ],
-                );
+        if let Some(tc) = tool_subject_update(request) {
+            if let Some(name) = tc.name.value() {
+                if self.denied_names.contains(name) {
+                    return select_by_kind(
+                        request,
+                        &[
+                            PermissionOptionKind::RejectOnce,
+                            PermissionOptionKind::RejectAlways,
+                        ],
+                    );
+                }
+                if self.allowed_names.contains(name) {
+                    return select_by_kind(
+                        request,
+                        &[
+                            PermissionOptionKind::AllowOnce,
+                            PermissionOptionKind::AllowAlways,
+                        ],
+                    );
+                }
             }
-            if self.allowed_names.contains(name) {
+            if let Some(kind) = tc.kind.value()
+                && self.allowed_kinds.contains(kind)
+            {
                 return select_by_kind(
                     request,
                     &[
@@ -204,17 +231,6 @@ impl PermissionPolicy for RuleBasedPolicy {
                 );
             }
         }
-        if let Some(kind) = request.tool_call.fields.kind
-            && self.allowed_kinds.contains(&kind)
-        {
-            return select_by_kind(
-                request,
-                &[
-                    PermissionOptionKind::AllowOnce,
-                    PermissionOptionKind::AllowAlways,
-                ],
-            );
-        }
         self.fallback.decide(request).await
     }
 }
@@ -222,15 +238,27 @@ impl PermissionPolicy for RuleBasedPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{SessionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields};
+    use crate::schema::{ToolCallId, ToolCallUpdate};
+
+    fn tool_request(kind: Option<ToolKind>, name: Option<&str>) -> RequestPermissionRequest {
+        let mut tc = ToolCallUpdate::new(ToolCallId::new("t1"));
+        if let Some(k) = kind {
+            tc = tc.kind(k);
+        }
+        if let Some(n) = name {
+            tc = tc.name(n);
+        }
+        RequestPermissionRequest::new(
+            crate::schema::SessionId::new("s1"),
+            "Allow?",
+            standard_permission_options(),
+        )
+        .subject(crate::schema::RequestPermissionSubject::from(tc))
+    }
 
     #[tokio::test]
     async fn auto_approve_prefers_allow_once() {
-        let req = RequestPermissionRequest::new(
-            SessionId::new("s1"),
-            ToolCallUpdate::new(ToolCallId::new("t1"), ToolCallUpdateFields::new()),
-            standard_permission_options(),
-        );
+        let req = tool_request(None, None);
         let resp = AutoApprovePolicy.decide(&req).await;
         assert_eq!(
             interpret_permission_response(&resp, &req.options),
@@ -242,28 +270,14 @@ mod tests {
     async fn rule_based_policy_allows_edit_and_denies_execute() {
         let policy = RuleBasedPolicy::accept_edits_preset();
 
-        let edit_req = RequestPermissionRequest::new(
-            SessionId::new("s1"),
-            ToolCallUpdate::new(
-                ToolCallId::new("t1"),
-                ToolCallUpdateFields::new().kind(ToolKind::Edit),
-            ),
-            standard_permission_options(),
-        );
+        let edit_req = tool_request(Some(ToolKind::Edit), None);
         let edit_resp = policy.decide(&edit_req).await;
         assert_eq!(
             interpret_permission_response(&edit_resp, &edit_req.options),
             PermissionDecision::AllowOnce
         );
 
-        let exec_req = RequestPermissionRequest::new(
-            SessionId::new("s1"),
-            ToolCallUpdate::new(
-                ToolCallId::new("t2"),
-                ToolCallUpdateFields::new().kind(ToolKind::Execute),
-            ),
-            standard_permission_options(),
-        );
+        let exec_req = tool_request(Some(ToolKind::Execute), None);
         let exec_resp = policy.decide(&exec_req).await;
         assert_eq!(
             interpret_permission_response(&exec_resp, &exec_req.options),

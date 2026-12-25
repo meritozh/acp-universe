@@ -71,7 +71,9 @@ impl HarnessKind {
     pub const fn transport_mode(self) -> &'static str {
         match self {
             Self::Codex => "Rust ACP translator over `codex app-server` (JSON-RPC 2.0)",
-            Self::Claude => "Rust ACP translator over `claude -p --input-format stream-json --output-format stream-json`",
+            Self::Claude => {
+                "Rust ACP translator over `claude -p --input-format stream-json --output-format stream-json`"
+            }
             Self::Antigravity => "Native ACP bridge/proxy over `agy acp --process-per-session`",
             Self::Grok => "Native ACP bridge/proxy over `grok agent stdio`",
         }

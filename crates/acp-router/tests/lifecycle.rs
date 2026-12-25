@@ -6,12 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acp_core::acp::{self, DynConnectTo, schema::ProtocolVersion, v1::ConnectionTo};
-use acp_core::schema::{
-    InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, StopReason,
-};
+use acp_core::acp::{self, DynConnectTo, schema::ProtocolVersion};
+use acp_core::acp_v2::{ConnectionTo, Responder};
+use acp_core::schema as v2;
 use acp_core::{HarnessConfig, parse_mcp_servers};
-use acp_router::{ClaudeAgent, ClientOptions, CodexAgent, UniverseClient};
+use acp_router::{ClaudeAgent, ClientEvent, ClientOptions, CodexAgent, UniverseClient};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
@@ -26,7 +25,7 @@ impl Fixture {
         let bin = dir.join("cli");
         fs::write(&bin, include_str!("lifecycle.py")).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = HarnessConfig::new().with_binary(bin).with_cwd(&dir);
+        let mut config = HarnessConfig::new().with_binary(&bin).with_cwd(&dir);
         config.env.insert("CASE".into(), case.into());
         if case == "privacy" {
             config
@@ -64,6 +63,30 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// Send a prompt and wait for the terminal idle stop reason. Returns `None` if
+/// the event stream closed before an idle state (upstream connection died).
+async fn await_terminal(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<ClientEvent>,
+    sid: &v2::SessionId,
+) -> Option<v2::StopReason> {
+    let mut active = false;
+    while let Some(ev) = events.recv().await {
+        if let ClientEvent::StateChanged {
+            session_id,
+            snapshot,
+        } = ev
+            && session_id == *sid
+        {
+            if !snapshot.is_idle() {
+                active = true;
+            } else if active {
+                return snapshot.stop_reason;
+            }
+        }
+    }
+    None
+}
+
 async fn drop_connection(case: &'static str, codex: bool) {
     let (fixture, agent) = Fixture::new(case, codex);
     let ready = Arc::new(Notify::new());
@@ -72,29 +95,39 @@ async fn drop_connection(case: &'static str, codex: bool) {
     let cwd = fixture.0.clone();
     let mut driver = Box::pin(
         acp::Client
-            .v1()
+            .v2()
             .on_receive_request(
-                async move |_req: RequestPermissionRequest, _responder, _cx| {
+                async move |_req: v2::RequestPermissionRequest,
+                            _responder: Responder<v2::RequestPermissionResponse>,
+                            _cx: ConnectionTo<acp::Agent>| {
                     permission.notify_one();
                     std::future::pending::<acp::Result<()>>().await
                 },
                 acp::on_receive_request!(),
             )
             .connect_with(agent, async move |cx: ConnectionTo<acp::Agent>| {
-                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
+                let init = v2::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    v2::Implementation::new("lifecycle", "0.0.0"),
+                );
+                let _ = cx.send_initialize(init).block_task().await?;
                 let new = cx
-                    .send_request(NewSessionRequest::new(cwd))
+                    .send_request(v2::NewSessionRequest::new(cwd))
                     .block_task()
                     .await?;
                 if case == "drop-idle" {
                     idle.notify_one();
                     std::future::pending::<()>().await;
                 }
-                cx.send_request(PromptRequest::new(new.session_id, vec!["ping".into()]))
-                    .block_task()
-                    .await?;
+                cx.send_request(v2::PromptRequest::new(
+                    new.session_id,
+                    vec![v2::ContentBlock::Text(v2::TextContent::new("ping"))],
+                ))
+                .block_task()
+                .await?;
+                // Keep the connection (and its process group) alive until the test drops it.
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
                 Ok(())
             }),
     );
@@ -135,29 +168,126 @@ async fn disconnect_reaps_cli_and_grandchild_on_a_live_runtime() {
 }
 
 #[tokio::test]
-async fn early_cancel_interrupts_once_and_stale_completion_cannot_end_next_turn() {
-    for case in ["cancel-reply", "cancel-event"] {
-        let (fixture, agent) = Fixture::new(case, true);
-        let (client, _) = UniverseClient::connect(agent, ClientOptions::new())
+async fn close_reaps_running_session_without_disconnecting() {
+    for codex in [false, true] {
+        let (fixture, agent) = Fixture::new("drop-close", codex);
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
             .await
             .unwrap();
-        let sid = client.new_session(&fixture.0).await.unwrap();
-        let cancel = async {
-            fixture.wait_file("starting").await;
-            client.cancel(sid.clone()).await.unwrap();
-            client.cancel(sid.clone()).await.unwrap();
-        };
-        let (result, ()) = timeout(3 * SECOND, async {
-            tokio::join!(client.prompt_text(sid.clone(), "ping"), cancel)
-        })
-        .await
-        .unwrap();
-        assert_eq!(result.unwrap().stop_reason, StopReason::Cancelled);
-        let next = timeout(SECOND, client.prompt_text(sid, "resume"))
+        let sid = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.send_prompt_text(sid.clone(), "hang").await.unwrap();
+        timeout(3 * SECOND, fixture.wait_file("prompt"))
+            .await
+            .unwrap();
+        let pids = fs::read_to_string(fixture.0.join("pids")).unwrap();
+        assert_eq!(pids.split_whitespace().count(), 2);
+        assert!(pids.split_whitespace().all(alive));
+        assert!(
+            client
+                .send_prompt_text(sid.clone(), "overlap")
+                .await
+                .is_err()
+        );
+
+        timeout(3 * SECOND, client.close_session(sid.clone()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(next.stop_reason, StopReason::EndTurn);
+        assert_eq!(
+            timeout(SECOND, await_terminal(&mut events, &sid))
+                .await
+                .unwrap(),
+            Some(v2::StopReason::Cancelled)
+        );
+        assert!(client.send_prompt_text(sid.clone(), "stale").await.is_err());
+        assert!(client.list_sessions(None).await.unwrap().is_empty());
+        timeout(3 * SECOND, async {
+            while pids.split_whitespace().any(alive) {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("close leaked PID(s) {pids}"));
+        client.close_session(sid).await.unwrap();
+        let fresh = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.close_session(fresh).await.unwrap();
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_codex_close_interrupts_a_pending_start_and_only_detaches_its_thread() {
+    let (fixture, agent) = Fixture::new("shared", true);
+    timeout(8 * SECOND, async {
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let first = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        let other = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.set_codex_goal(&first, "test", None).await.unwrap();
+        client
+            .send_prompt_text(first.clone(), "ping")
+            .await
+            .unwrap();
+        fixture.wait_file("starting").await;
+        client.close_session(first.clone()).await.unwrap();
+        assert_eq!(
+            await_terminal(&mut events, &first).await,
+            Some(v2::StopReason::Cancelled)
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("interrupts")).unwrap(),
+            "interrupt\n"
+        );
+        assert!(fixture.0.join("unsubscribed").exists());
+        assert!(client.get_codex_goal(&first).await.is_err());
+        client
+            .send_prompt_text(other.clone(), "still attached")
+            .await
+            .unwrap();
+        assert_eq!(
+            await_terminal(&mut events, &other).await,
+            Some(v2::StopReason::EndTurn)
+        );
+        client.close_session(other).await.unwrap();
+        client.close().await.unwrap();
+    })
+    .await
+    .expect("shared server stalled on close");
+}
+
+#[tokio::test]
+async fn early_cancel_interrupts_once_and_stale_completion_cannot_end_next_turn() {
+    for case in ["cancel-reply", "cancel-event"] {
+        let (fixture, agent) = Fixture::new(case, true);
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let sid = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        let cancel = async {
+            fixture.wait_file("starting").await;
+            client.cancel_session(sid.clone()).await.unwrap();
+            client.cancel_session(sid.clone()).await.unwrap();
+        };
+        client.send_prompt_text(sid.clone(), "ping").await.unwrap();
+        let (stop, ()) = tokio::join!(
+            timeout(3 * SECOND, await_terminal(&mut events, &sid)),
+            cancel
+        );
+        let stop = stop
+            .expect("terminal timeout")
+            .expect("event stream closed");
+        assert_eq!(stop, v2::StopReason::Cancelled);
+
+        client
+            .send_prompt_text(sid.clone(), "resume")
+            .await
+            .unwrap();
+        let next = timeout(SECOND, await_terminal(&mut events, &sid))
+            .await
+            .unwrap()
+            .expect("event stream closed");
+        assert_eq!(next, v2::StopReason::EndTurn);
         assert_eq!(
             fs::read_to_string(fixture.0.join("interrupts")).unwrap(),
             "interrupt\n"
@@ -178,22 +308,27 @@ async fn exit_and_eof_fail_pending_and_future_requests() {
     for case in ["after-turn", "mid-prompt", "eof", "inherited"] {
         for codex in [false, true] {
             let (fixture, agent) = Fixture::new(case, codex);
-            let (client, _) = UniverseClient::connect(agent, ClientOptions::new())
+            let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
                 .await
                 .unwrap();
-            let sid = client.new_session(&fixture.0).await.unwrap();
-            let first = timeout(SECOND, client.prompt_text(sid.clone(), "ping"))
+            let sid = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+            client.send_prompt_text(sid.clone(), "ping").await.unwrap();
+            let first = timeout(SECOND, await_terminal(&mut events, &sid))
                 .await
                 .unwrap();
             if case == "after-turn" {
-                assert_eq!(first.unwrap().stop_reason, StopReason::EndTurn);
+                assert_eq!(first, Some(v2::StopReason::EndTurn));
             } else {
-                assert!(first.is_err());
+                // Process dies mid-turn: the stream closes or reports an error stop reason.
+                let failed = first
+                    .as_ref()
+                    .is_none_or(|r| matches!(r, v2::StopReason::Error(_)));
+                assert!(failed, "expected failure for {case}, got {first:?}");
             }
             sleep(Duration::from_millis(150)).await;
             if codex {
                 assert!(
-                    timeout(SECOND, client.new_session(&fixture.0))
+                    timeout(SECOND, client.new_session(&fixture.0, Vec::new()))
                         .await
                         .unwrap()
                         .is_err()
@@ -212,12 +347,17 @@ async fn exit_and_eof_fail_pending_and_future_requests() {
                         .is_err()
                 );
             }
-            assert!(
-                timeout(SECOND, client.prompt_text(sid, "again"))
-                    .await
-                    .unwrap()
-                    .is_err()
-            );
+            client
+                .send_prompt_text(sid.clone(), "again")
+                .await
+                .expect("v2 prompt acceptance");
+            let again = timeout(SECOND, await_terminal(&mut events, &sid))
+                .await
+                .unwrap();
+            let failed = again
+                .as_ref()
+                .is_none_or(|r| matches!(r, v2::StopReason::Error(_)));
+            assert!(failed, "expected follow-up turn to fail, got {again:?}");
             client.close().await.unwrap();
         }
     }
@@ -234,20 +374,18 @@ async fn cli_diagnostics_do_not_echo_argv_env_or_mcp() {
     tracing::subscriber::set_global_default(subscriber).unwrap();
     for codex in [false, true] {
         let (fixture, agent) = Fixture::new("privacy", codex);
-        let (client, _) = UniverseClient::connect(agent, ClientOptions::new())
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
             .await
             .unwrap();
         let servers = parse_mcp_servers(r#"{"mcpServers":{"private":{"command":"bridge","env":{"PATH_SOCKET":"/tmp/SENTINEL-mcp.sock"}}}}"#).unwrap();
-        let sid = client
-            .new_session_with_mcp(&fixture.0, servers)
-            .await
-            .unwrap();
+        let sid = client.new_session(&fixture.0, servers).await.unwrap();
         for attempt in 0..2 {
-            let err = timeout(SECOND, client.prompt_text(sid.clone(), "ping"))
+            client.send_prompt_text(sid.clone(), "ping").await.unwrap();
+            let stop = timeout(SECOND, await_terminal(&mut events, &sid))
                 .await
                 .unwrap()
-                .unwrap_err();
-            let data = format!("{err:?}");
+                .expect("event stream closed");
+            let data = format!("{stop:?}");
             assert!(!data.contains("SENTINEL") && data.len() < 1024);
             if attempt == 0 {
                 assert!(data.contains("turn failed"));

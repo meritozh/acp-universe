@@ -212,6 +212,9 @@ impl Default for GrokBridge {
 
 impl ConnectTo<Client> for GrokBridge {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
+        if self.config.base.effort.as_deref() == Some("persistent") {
+            return Err(acp::Error::invalid_params().data("persistent is Codex only"));
+        }
         self.bridge.connect_to(client).await
     }
 }
