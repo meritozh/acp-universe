@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use futures::future::{AbortHandle, Abortable};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::acp::{
@@ -15,6 +18,22 @@ pub async fn serve_stdio(agent: impl ConnectTo<Client>) -> acp::Result<()> {
     agent.connect_to(Stdio::new()).await
 }
 
+/// Serializes state snapshots with detach and binds permission replies to
+/// the foreground turn that requested them, including autonomous turns.
+#[derive(Default)]
+struct Attachment {
+    closed: bool,
+    // Dropping the sender wakes every pending permission on this turn.
+    permissions: Option<watch::Sender<()>>,
+}
+
+impl Attachment {
+    fn close(&mut self) {
+        self.closed = true;
+        self.permissions = None;
+    }
+}
+
 /// Active connection context passed to [`AgentBackend`] methods so they can stream
 /// ACP v2 `session/update` notifications, send `session/request_permission`, and
 /// publish independent background-work state.
@@ -25,6 +44,9 @@ pub async fn serve_stdio(agent: impl ConnectTo<Client>) -> acp::Result<()> {
 pub struct SessionContext {
     connection: ConnectionTo<Client>,
     tracker: BackgroundWorkTracker,
+    // All contexts for an attachment share this gate. A previous attachment
+    // cannot publish updates after close, even if the same id is resumed.
+    attachment: Arc<Mutex<Attachment>>,
     agent_msg_id: v2::MessageId,
     thought_msg_id: v2::MessageId,
 }
@@ -38,9 +60,18 @@ impl SessionContext {
         Self {
             connection,
             tracker,
+            attachment: Arc::default(),
             agent_msg_id: v2::MessageId::new(format!("agent-msg-{turn_seq}")),
             thought_msg_id: v2::MessageId::new(format!("thought-msg-{turn_seq}")),
         }
+    }
+
+    fn live(&self) -> acp::Result<std::sync::MutexGuard<'_, Attachment>> {
+        let attachment = self.attachment.lock().unwrap();
+        if attachment.closed {
+            return Err(acp::Error::request_cancelled());
+        }
+        Ok(attachment)
     }
 
     fn sid_str(sid: &v2::SessionId) -> String {
@@ -53,6 +84,7 @@ impl SessionContext {
         session_id: &v2::SessionId,
         update: v2::SessionUpdate,
     ) -> acp::Result<()> {
+        let _guard = self.live()?;
         self.connection
             .send_notification(v2::UpdateSessionNotification::new(
                 session_id.clone(),
@@ -139,21 +171,49 @@ impl SessionContext {
         request: v2::RequestPermissionRequest,
     ) -> acp::Result<v2::RequestPermissionResponse> {
         let sid = Self::sid_str(&request.session_id);
-        let bg = self.tracker.background_items(&sid);
-        let _ = self.emit_state(
-            &sid,
-            v2::StateUpdate::RequiresAction(v2::RequiresActionStateUpdate::new().background(bg)),
-        );
+        let (pending, mut ended) = {
+            let attachment = self.live()?;
+            let turn = attachment
+                .permissions
+                .as_ref()
+                .ok_or_else(acp::Error::request_cancelled)?;
+            let bg = self.tracker.background_items(&sid);
+            self.emit_state(
+                &sid,
+                v2::StateUpdate::RequiresAction(
+                    v2::RequiresActionStateUpdate::new().background(bg),
+                ),
+            )?;
+            (self.connection.send_request(request), turn.subscribe())
+        };
+        let response = tokio::select! {
+            _ = ended.changed() => return Err(acp::Error::request_cancelled()),
+            result = pending.block_task() => result,
+        };
 
-        let response = self.connection.send_request(request).block_task().await;
-
-        let bg_after = self.tracker.background_items(&sid);
-        let _ = self.emit_state(
-            &sid,
-            v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(bg_after)),
-        );
-
+        let attachment = self.live()?;
+        // Both futures may have become ready before this task was polled.
+        ended
+            .has_changed()
+            .map_err(|_| acp::Error::request_cancelled())?;
+        if attachment
+            .permissions
+            .as_ref()
+            .is_some_and(|turn| turn.receiver_count() == 1)
+        {
+            let bg = self.tracker.background_items(&sid);
+            self.emit_state(
+                &sid,
+                v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(bg)),
+            )?;
+        }
+        drop(ended);
         response
+    }
+
+    /// Current independent background work, including while a backend is detaching.
+    pub fn background_items(&self, session_id: &v2::SessionId) -> Vec<v2::BackgroundWork> {
+        self.tracker.background_items(&session_id.0)
     }
 
     /// Register an independent background work item.
@@ -163,6 +223,7 @@ impl SessionContext {
         item: v2::BackgroundWork,
     ) -> acp::Result<()> {
         let sid = Self::sid_str(session_id);
+        let _guard = self.live()?;
         let bg = self.tracker.register_background(&sid, item);
         let current = self.tracker.snapshot(&sid).unwrap_or_default();
         self.emit_snapshot_state(&sid, &current, bg)
@@ -176,6 +237,7 @@ impl SessionContext {
         item: Option<v2::BackgroundWork>,
     ) -> acp::Result<()> {
         let sid = Self::sid_str(session_id);
+        let _guard = self.live()?;
         let bg = self.tracker.upsert_other_background(&sid, kind, item);
         let current = self.tracker.snapshot(&sid).unwrap_or_default();
         self.emit_snapshot_state(&sid, &current, bg)
@@ -188,6 +250,7 @@ impl SessionContext {
         item: &v2::BackgroundWork,
     ) -> acp::Result<()> {
         let sid = Self::sid_str(session_id);
+        let _guard = self.live()?;
         let bg = self.tracker.complete_background(&sid, item);
         let current = self.tracker.snapshot(&sid).unwrap_or_default();
         self.emit_snapshot_state(&sid, &current, bg)
@@ -196,6 +259,10 @@ impl SessionContext {
     /// Transition foreground state to `Running` (e.g. autonomous wakeup).
     pub fn notify_foreground_running(&self, session_id: &v2::SessionId) -> acp::Result<()> {
         let sid = Self::sid_str(session_id);
+        let mut attachment = self.live()?;
+        attachment
+            .permissions
+            .get_or_insert_with(|| watch::channel(()).0);
         let bg = self.tracker.background_items(&sid);
         self.emit_state(
             &sid,
@@ -210,6 +277,8 @@ impl SessionContext {
         stop_reason: Option<v2::StopReason>,
     ) -> acp::Result<()> {
         let sid = Self::sid_str(session_id);
+        let mut attachment = self.live()?;
+        attachment.permissions = None;
         let bg = self.tracker.background_items(&sid);
         self.emit_state(
             &sid,
@@ -246,6 +315,7 @@ impl SessionContext {
         self.emit_state(session_id, state)
     }
 
+    // Caller holds the attachment guard through both the tracker and wire writes.
     fn emit_state(&self, session_id: &str, state: v2::StateUpdate) -> acp::Result<()> {
         self.tracker.apply_state_update(session_id, &state);
         self.connection
@@ -280,6 +350,33 @@ pub trait AgentBackend: Send + Sync + 'static {
     /// that a missing or immediately-exiting harness fails the handshake instead of
     /// being deferred to the first session request.
     async fn initialize(&self) -> acp::Result<()> {
+        Ok(())
+    }
+
+    fn auth_methods(&self) -> Vec<v2::AuthMethod> {
+        Vec::new()
+    }
+
+    async fn login(&self, _req: v2::LoginAuthRequest) -> acp::Result<v2::LoginAuthResponse> {
+        Err(acp::Error::method_not_found())
+    }
+
+    async fn logout(&self, _req: v2::LogoutAuthRequest) -> acp::Result<v2::LogoutAuthResponse> {
+        Err(acp::Error::method_not_found())
+    }
+
+    /// Release the attachment, including background resources, after cancellation.
+    async fn close_session(&self, _sid: &v2::SessionId) -> acp::Result<()> {
+        Ok(())
+    }
+
+    /// Backends with retained history stream it during resume before returning.
+    fn supports_replay(&self) -> bool {
+        false
+    }
+
+    /// Reject unsupported input before acknowledging insertion.
+    fn validate_prompt(&self, _req: &v2::PromptRequest) -> acp::Result<()> {
         Ok(())
     }
 
@@ -336,10 +433,29 @@ pub trait AgentBackend: Send + Sync + 'static {
     }
 }
 
-#[derive(Clone)]
+struct Turn {
+    abort: AbortHandle,
+    started: bool,
+    cancelled: bool,
+}
+
 struct SessionMeta {
     cwd: std::path::PathBuf,
-    active: bool,
+    attachment: Arc<Mutex<Attachment>>,
+    turn: Option<Turn>,
+    // Only live ACP insertions are retained, never the text of prompts.
+    submissions: HashMap<v2::IdempotencyKey, v2::MessageId>,
+}
+
+impl SessionMeta {
+    fn new(cwd: std::path::PathBuf, ctx: &SessionContext) -> Self {
+        Self {
+            cwd,
+            attachment: ctx.attachment.clone(),
+            turn: None,
+            submissions: HashMap::new(),
+        }
+    }
 }
 
 /// Bridges an [`AgentBackend`] into a native ACP v2 [`ConnectTo<Client>`] component
@@ -348,7 +464,7 @@ struct SessionMeta {
 pub struct BackendAgent<B: AgentBackend> {
     backend: Arc<B>,
     tracker: BackgroundWorkTracker,
-    sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, SessionMeta>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionMeta>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -374,7 +490,7 @@ impl<B: AgentBackend> BackendAgent<B> {
         Self {
             backend,
             tracker: BackgroundWorkTracker::new(),
-            sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            sessions: Arc::default(),
             seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -391,12 +507,155 @@ impl<B: AgentBackend> BackendAgent<B> {
     fn context(&self, cx: ConnectionTo<Client>) -> SessionContext {
         SessionContext::new(cx, self.tracker.clone(), self.next_seq())
     }
+
+    fn attached(
+        &self,
+        sid: &v2::SessionId,
+        cx: ConnectionTo<Client>,
+    ) -> acp::Result<SessionContext> {
+        let mut ctx = self.context(cx);
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(sid.0.as_ref())
+            .ok_or_else(|| v2::Error::session_not_found(sid.clone()))?;
+        ctx.attachment = session.attachment.clone();
+        Ok(ctx)
+    }
+
+    fn accept_prompt(
+        &self,
+        req: v2::PromptRequest,
+        responder: Responder<v2::PromptResponse>,
+        cx: ConnectionTo<Client>,
+    ) -> acp::Result<()> {
+        let sid = req.session_id.clone();
+        let mut ctx = self.context(cx.clone());
+        let (abort, registration) = AbortHandle::new_pair();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get_mut(sid.0.as_ref()) else {
+                return responder.respond_with_error(v2::Error::session_not_found(sid).into());
+            };
+            if let Some(key) = &req.idempotency_key
+                && let Some(id) = session.submissions.get(key)
+            {
+                return responder.respond(v2::PromptResponse::new(id.clone()));
+            }
+            if session.turn.is_some() || self.tracker.snapshot(&sid.0).is_some_and(|s| !s.is_idle())
+            {
+                return responder
+                    .respond_with_error(acp::Error::invalid_params().data("session is busy"));
+            }
+            if req.prompt.is_empty() {
+                return responder
+                    .respond_with_error(acp::Error::invalid_params().data("empty prompt"));
+            }
+            if let Err(err) = self.backend.validate_prompt(&req) {
+                return responder.respond_with_error(err);
+            }
+            ctx.attachment = session.attachment.clone();
+            let id = v2::MessageId::new(uuid::Uuid::new_v4().to_string());
+            if let Some(key) = req.idempotency_key.clone() {
+                session.submissions.insert(key, id.clone());
+            }
+            session.turn = Some(Turn {
+                abort,
+                started: false,
+                cancelled: false,
+            });
+            ctx.send_update(
+                &sid,
+                v2::SessionUpdate::UserMessage(
+                    v2::UserMessage::new(id.clone()).content(req.prompt.clone()),
+                ),
+            )?;
+            responder.respond(v2::PromptResponse::new(id))?;
+            ctx.notify_foreground_running(&sid)?;
+        }
+
+        let backend = self.backend.clone();
+        let sessions = self.sessions.clone();
+        cx.spawn(async move {
+            let work = async {
+                // A queued task can be cancelled before it gets its first poll.
+                {
+                    let mut sessions = sessions.lock().unwrap();
+                    let Some(turn) = sessions.get_mut(sid.0.as_ref())
+                        .filter(|s| Arc::ptr_eq(&s.attachment, &ctx.attachment))
+                        .and_then(|s| s.turn.as_mut())
+                    else { return Ok(v2::StopReason::Cancelled); };
+                    if turn.cancelled {
+                        return Ok(v2::StopReason::Cancelled);
+                    }
+                    turn.started = true;
+                }
+                backend.prompt(req, ctx.clone()).await
+            };
+            let Ok(result) = Abortable::new(work, registration).await else {
+                // Close owns the final idle notification.
+                return Ok(());
+            };
+            let mut sessions = sessions.lock().unwrap();
+            if let Some(session) = sessions.get_mut(sid.0.as_ref())
+                && Arc::ptr_eq(&session.attachment, &ctx.attachment)
+                && let Some(turn) = session.turn.take()
+            {
+                let reason = if turn.cancelled {
+                    v2::StopReason::Cancelled
+                } else {
+                    result.unwrap_or_else(|err| {
+                        warn!(code = ?err.code, session_id = %sid.0, "ACP v2 prompt execution error");
+                        v2::StopReason::Error(v2::ErrorStopReason::new().error(v2::Error::from(err)))
+                    })
+                };
+                ctx.notify_foreground_idle(&sid, Some(reason))?;
+            }
+            Ok(())
+        })
+    }
+
+    async fn close(&self, sid: v2::SessionId, cx: ConnectionTo<Client>) -> acp::Result<()> {
+        let Some(session) = self.sessions.lock().unwrap().remove(sid.0.as_ref()) else {
+            return Ok(());
+        };
+        session.attachment.lock().unwrap().close();
+        let busy =
+            session.turn.is_some() || self.tracker.snapshot(&sid.0).is_some_and(|s| !s.is_idle());
+        if let Some(turn) = &session.turn {
+            turn.abort.abort();
+        }
+        if busy
+            && session
+                .turn
+                .as_ref()
+                .is_none_or(|turn| turn.started && !turn.cancelled)
+        {
+            let _ = self
+                .backend
+                .cancel(v2::CancelSessionNotification::new(sid.clone()))
+                .await;
+        }
+        let result = self.backend.close_session(&sid).await;
+        self.tracker.remove_session(&sid.0);
+        if busy {
+            let idle = v2::IdleStateUpdate::new()
+                .stop_reason(v2::StopReason::Cancelled)
+                .background(Vec::new());
+            cx.send_notification(v2::UpdateSessionNotification::new(
+                sid,
+                v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle)),
+            ))?;
+        }
+        result
+    }
 }
 
 impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> acp::Result<()> {
         let name = self.backend.info().name.clone();
         let this_init = self.clone();
+        let login = self.backend.clone();
+        let logout = self.backend.clone();
         let this_new = self.clone();
         let this_list = self.clone();
         let this_resume = self.clone();
@@ -414,15 +673,34 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                             responder: Responder<v2::InitializeResponse>,
                             _cx: ConnectionTo<Client>| {
                     debug!("ACP v2 initialize request");
-                    this_init.backend.initialize().await?;
+                    if let Err(err) = this_init.backend.initialize().await {
+                        return responder.respond_with_error(err);
+                    }
                     let info = this_init.backend.info();
                     let mut caps = this_init.backend.capabilities();
                     if let Some(meta) = this_init.backend.capabilities_meta() {
                         caps = caps.meta(meta);
                     }
-                    let resp =
-                        v2::InitializeResponse::new(req.protocol_version, info).capabilities(caps);
+                    let resp = v2::InitializeResponse::new(req.protocol_version, info)
+                        .capabilities(caps)
+                        .auth_methods(this_init.backend.auth_methods());
                     responder.respond(resp)
+                },
+                acp::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v2::LoginAuthRequest,
+                            responder: Responder<v2::LoginAuthResponse>,
+                            _cx| {
+                    responder.respond_with_result(login.login(req).await)
+                },
+                acp::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v2::LogoutAuthRequest,
+                            responder: Responder<v2::LogoutAuthResponse>,
+                            _cx| {
+                    responder.respond_with_result(logout.logout(req).await)
                 },
                 acp::on_receive_request!(),
             )
@@ -432,11 +710,14 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                             cx: ConnectionTo<Client>| {
                     let cwd = req.cwd.0.clone();
                     let ctx = this_new.context(cx.clone());
-                    let resp = this_new.backend.new_session(req, ctx).await?;
+                    let resp = match this_new.backend.new_session(req, ctx.clone()).await {
+                        Ok(resp) => resp,
+                        Err(err) => return responder.respond_with_error(err),
+                    };
                     let sid = resp.session_id.clone();
 
                     if let Ok(mut map) = this_new.sessions.lock() {
-                        map.insert(sid.0.to_string(), SessionMeta { cwd, active: true });
+                        map.insert(sid.0.to_string(), SessionMeta::new(cwd, &ctx));
                     }
 
                     let idle =
@@ -461,8 +742,7 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                         .map(|map| {
                             map.iter()
                                 .filter(|(_, meta)| {
-                                    meta.active
-                                        && req.cwd.as_ref().is_none_or(|cwd| cwd.0 == meta.cwd)
+                                    req.cwd.as_ref().is_none_or(|cwd| cwd.0 == meta.cwd)
                                 })
                                 .map(|(id, meta)| {
                                     v2::SessionInfo::new(
@@ -483,11 +763,49 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                             cx: ConnectionTo<Client>| {
                     let sid = req.session_id.clone();
                     let cwd = req.cwd.0.clone();
+                    let replay = req.replay_from.is_some();
+                    if replay
+                        && (!matches!(req.replay_from, Some(v2::ReplayFrom::Start(_)))
+                            || !this_resume.backend.supports_replay())
+                    {
+                        return responder.respond_with_error(
+                            acp::Error::invalid_params().data("unsupported replay cursor"),
+                        );
+                    }
+                    if this_resume
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(sid.0.as_ref())
+                        .is_some_and(|s| s.turn.is_some())
+                        || this_resume
+                            .tracker
+                            .snapshot(&sid.0)
+                            .is_some_and(|s| !s.is_idle())
+                    {
+                        return responder.respond_with_error(
+                            acp::Error::invalid_params().data("session is busy"),
+                        );
+                    }
                     let ctx = this_resume.context(cx.clone());
-                    let resp = this_resume.backend.resume_session(req, ctx).await?;
-
-                    if let Ok(mut map) = this_resume.sessions.lock() {
-                        map.insert(sid.0.to_string(), SessionMeta { cwd, active: true });
+                    let resp = match this_resume.backend.resume_session(req, ctx.clone()).await {
+                        Ok(resp) => resp,
+                        Err(err) => return responder.respond_with_error(err),
+                    };
+                    {
+                        let mut sessions = this_resume.sessions.lock().unwrap();
+                        let mut next = SessionMeta::new(cwd, &ctx);
+                        if let Some(prev) = sessions.remove(sid.0.as_ref()) {
+                            prev.attachment.lock().unwrap().close();
+                            next.submissions = prev.submissions;
+                        }
+                        sessions.insert(sid.0.to_string(), next);
+                    }
+                    if replay {
+                        ctx.send_update(
+                            &sid,
+                            v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
+                        )?;
                     }
 
                     let bg = this_resume.tracker.background_items(sid.0.as_ref());
@@ -507,18 +825,9 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
             .on_receive_request(
                 async move |req: v2::CloseSessionRequest,
                             responder: Responder<v2::CloseSessionResponse>,
-                            _cx: ConnectionTo<Client>| {
-                    let sid = req.session_id.0.to_string();
-                    if let Ok(mut map) = this_close.sessions.lock()
-                        && let Some(meta) = map.get_mut(&sid)
-                    {
-                        meta.active = false;
-                    }
-                    let _ = this_close
-                        .backend
-                        .cancel(v2::CancelSessionNotification::new(v2::SessionId::new(sid)))
-                        .await;
-                    responder.respond(v2::CloseSessionResponse::new())
+                            cx: ConnectionTo<Client>| {
+                    let result = this_close.close(req.session_id, cx).await;
+                    responder.respond_with_result(result.map(|()| v2::CloseSessionResponse::new()))
                 },
                 acp::on_receive_request!(),
             )
@@ -526,51 +835,7 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                 async move |req: v2::PromptRequest,
                             responder: Responder<v2::PromptResponse>,
                             cx: ConnectionTo<Client>| {
-                    let sid = req.session_id.clone();
-                    let turn_seq = this_prompt.next_seq();
-                    let user_msg_id = v2::MessageId::new(format!("user-msg-{turn_seq}"));
-
-                    // ACP v2: acknowledge prompt acceptance immediately.
-                    responder.respond(v2::PromptResponse::new(user_msg_id.clone()))?;
-
-                    let ctx =
-                        SessionContext::new(cx.clone(), this_prompt.tracker.clone(), turn_seq);
-                    let backend = Arc::clone(&this_prompt.backend);
-                    let tracker = this_prompt.tracker.clone();
-                    let spawn_cx = cx.clone();
-
-                    cx.spawn(async move {
-                        let bg = tracker.background_items(sid.0.as_ref());
-                        let running =
-                            v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(bg));
-                        tracker.apply_state_update(sid.0.as_ref(), &running);
-                        let _ = spawn_cx.send_notification(v2::UpdateSessionNotification::new(
-                            sid.clone(),
-                            v2::SessionUpdate::StateUpdate(running),
-                        ));
-
-                        let stop_reason = match backend.prompt(req, ctx).await {
-                            Ok(reason) => reason,
-                            Err(err) => {
-                                warn!(%err, session_id = %sid.0, "ACP v2 prompt execution error");
-                                let schema_err: v2::Error = err.into();
-                                v2::StopReason::Error(v2::ErrorStopReason::new().error(schema_err))
-                            }
-                        };
-
-                        let remaining_bg = tracker.background_items(sid.0.as_ref());
-                        let idle = v2::StateUpdate::Idle(
-                            v2::IdleStateUpdate::new()
-                                .stop_reason(stop_reason)
-                                .background(remaining_bg),
-                        );
-                        tracker.apply_state_update(sid.0.as_ref(), &idle);
-                        let _ = spawn_cx.send_notification(v2::UpdateSessionNotification::new(
-                            sid,
-                            v2::SessionUpdate::StateUpdate(idle),
-                        ));
-                        Ok(())
-                    })
+                    this_prompt.accept_prompt(req, responder, cx)
                 },
                 acp::on_receive_request!(),
             )
@@ -578,9 +843,12 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                 async move |req: v2::SetSessionConfigOptionRequest,
                             responder: Responder<v2::SetSessionConfigOptionResponse>,
                             cx: ConnectionTo<Client>| {
-                    let ctx = this_config.context(cx);
-                    let resp = this_config.backend.set_config_option(req, ctx).await?;
-                    responder.respond(resp)
+                    let ctx = match this_config.attached(&req.session_id, cx) {
+                        Ok(ctx) => ctx,
+                        Err(err) => return responder.respond_with_error(err),
+                    };
+                    responder
+                        .respond_with_result(this_config.backend.set_config_option(req, ctx).await)
                 },
                 acp::on_receive_request!(),
             )
@@ -594,7 +862,18 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                                 .data(format!("method `{}` not found", req.method)),
                         );
                     }
-                    let ctx = this_ext.context(cx);
+                    let ctx = match req
+                        .params
+                        .get("threadId")
+                        .or_else(|| req.params.get("sessionId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        Some(sid) => match this_ext.attached(&v2::SessionId::new(sid), cx) {
+                            Ok(ctx) => ctx,
+                            Err(err) => return responder.respond_with_error(err),
+                        },
+                        None => this_ext.context(cx),
+                    };
                     let res = this_ext
                         .backend
                         .ext_request(&req.method, req.params, ctx)
@@ -604,12 +883,30 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                 acp::on_receive_request!(),
             )
             .on_receive_notification(
-                async move |notif: v2::CancelSessionNotification, cx: ConnectionTo<Client>| {
-                    let backend = Arc::clone(&this_cancel.backend);
-                    cx.spawn(async move {
-                        let _ = backend.cancel(notif).await;
-                        Ok(())
-                    })
+                async move |notif: v2::CancelSessionNotification, _cx: ConnectionTo<Client>| {
+                    {
+                        let mut sessions = this_cancel.sessions.lock().unwrap();
+                        if let Some(session) = sessions.get_mut(notif.session_id.0.as_ref()) {
+                            if let Some(turn) = &mut session.turn {
+                                if turn.cancelled {
+                                    return Ok(());
+                                }
+                                turn.cancelled = true;
+                                if !turn.started {
+                                    return Ok(());
+                                }
+                            } else if this_cancel
+                                .tracker
+                                .snapshot(&notif.session_id.0)
+                                .is_none_or(|s| s.is_idle())
+                            {
+                                return Ok(());
+                            }
+                            session.attachment.lock().unwrap().permissions = None;
+                        }
+                    }
+                    // Child sessions may be cancellable without a top-level entry.
+                    this_cancel.backend.cancel(notif).await
                 },
                 acp::on_receive_notification!(),
             )

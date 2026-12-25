@@ -80,9 +80,17 @@ pub enum ClientEvent {
 }
 
 enum ClientCommand {
+    Login {
+        req: v2::LoginAuthRequest,
+        reply: oneshot::Sender<acp::Result<v2::LoginAuthResponse>>,
+    },
+    Logout {
+        req: v2::LogoutAuthRequest,
+        reply: oneshot::Sender<acp::Result<v2::LogoutAuthResponse>>,
+    },
     NewSession {
         req: v2::NewSessionRequest,
-        reply: oneshot::Sender<acp::Result<v2::SessionId>>,
+        reply: oneshot::Sender<acp::Result<v2::NewSessionResponse>>,
     },
     ListSessions {
         req: v2::ListSessionsRequest,
@@ -247,14 +255,26 @@ impl UniverseClient {
 
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
+                            ClientCommand::Login { req, reply } => {
+                                let cx_clone = cx.clone();
+                                let _ = cx.spawn(async move {
+                                    let res = cx_clone.send_request(req).block_task().await;
+                                    let _ = reply.send(res);
+                                    Ok(())
+                                });
+                            }
+                            ClientCommand::Logout { req, reply } => {
+                                let cx_clone = cx.clone();
+                                let _ = cx.spawn(async move {
+                                    let res = cx_clone.send_request(req).block_task().await;
+                                    let _ = reply.send(res);
+                                    Ok(())
+                                });
+                            }
                             ClientCommand::NewSession { req, reply } => {
                                 let cx_clone = cx.clone();
                                 let _ = cx.spawn(async move {
-                                    let res = cx_clone
-                                        .send_request(req)
-                                        .block_task()
-                                        .await
-                                        .map(|r| r.session_id);
+                                    let res = cx_clone.send_request(req).block_task().await;
                                     let _ = reply.send(res);
                                     Ok(())
                                 });
@@ -364,11 +384,48 @@ impl UniverseClient {
         self.tracker.snapshot(session_id)
     }
 
+    /// Authenticate with an agent-driven method from the initialize response.
+    pub async fn login(
+        &self,
+        method_id: impl Into<v2::AuthMethodId>,
+    ) -> acp::Result<v2::LoginAuthResponse> {
+        let (tx, rx) = oneshot::channel();
+        let req = v2::LoginAuthRequest::new(method_id);
+        self.cmd_tx
+            .send(ClientCommand::Login { req, reply: tx })
+            .map_err(|_| acp::Error::internal_error().data("v2 client connection closed"))?;
+        rx.await
+            .map_err(|_| acp::Error::internal_error().data("login dropped"))?
+    }
+
+    /// Sign out of an agent that advertises ACP authentication.
+    pub async fn logout(&self) -> acp::Result<v2::LogoutAuthResponse> {
+        let (tx, rx) = oneshot::channel();
+        let req = v2::LogoutAuthRequest::new();
+        self.cmd_tx
+            .send(ClientCommand::Logout { req, reply: tx })
+            .map_err(|_| acp::Error::internal_error().data("v2 client connection closed"))?;
+        rx.await
+            .map_err(|_| acp::Error::internal_error().data("logout dropped"))?
+    }
+
     pub async fn new_session(
         &self,
         cwd: impl Into<PathBuf>,
         mcp_servers: Vec<v2::McpServer>,
     ) -> acp::Result<v2::SessionId> {
+        Ok(self
+            .new_session_with_response(cwd, mcp_servers)
+            .await?
+            .session_id)
+    }
+
+    /// Create a session and keep the initial config options and metadata.
+    pub async fn new_session_with_response(
+        &self,
+        cwd: impl Into<PathBuf>,
+        mcp_servers: Vec<v2::McpServer>,
+    ) -> acp::Result<v2::NewSessionResponse> {
         let (tx, rx) = oneshot::channel();
         let req =
             v2::NewSessionRequest::new(v2::AbsolutePath::new(cwd.into())).mcp_servers(mcp_servers);
@@ -398,9 +455,17 @@ impl UniverseClient {
         cwd: impl Into<PathBuf>,
         mcp_servers: Vec<v2::McpServer>,
     ) -> acp::Result<v2::ResumeSessionResponse> {
-        let (tx, rx) = oneshot::channel();
         let req = v2::ResumeSessionRequest::new(session_id, v2::AbsolutePath::new(cwd.into()))
             .mcp_servers(mcp_servers);
+        self.resume_session_with_request(req).await
+    }
+
+    /// Resume with optional history replay via `replay_from`.
+    pub async fn resume_session_with_request(
+        &self,
+        req: v2::ResumeSessionRequest,
+    ) -> acp::Result<v2::ResumeSessionResponse> {
+        let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ClientCommand::ResumeSession { req, reply: tx })
             .map_err(|_| acp::Error::internal_error().data("v2 client connection closed"))?;
@@ -413,12 +478,16 @@ impl UniverseClient {
         session_id: impl Into<v2::SessionId>,
     ) -> acp::Result<v2::CloseSessionResponse> {
         let (tx, rx) = oneshot::channel();
-        let req = v2::CloseSessionRequest::new(session_id);
+        let session_id = session_id.into();
+        let req = v2::CloseSessionRequest::new(session_id.clone());
         self.cmd_tx
             .send(ClientCommand::CloseSession { req, reply: tx })
             .map_err(|_| acp::Error::internal_error().data("v2 client connection closed"))?;
-        rx.await
-            .map_err(|_| acp::Error::internal_error().data("close_session dropped"))?
+        let resp = rx
+            .await
+            .map_err(|_| acp::Error::internal_error().data("close_session dropped"))??;
+        self.tracker.remove_session(&session_id.0);
+        Ok(resp)
     }
 
     /// Submit a text prompt (ACP v2 non-blocking acceptance: returns `PromptResponse`
@@ -428,11 +497,16 @@ impl UniverseClient {
         session_id: impl Into<v2::SessionId>,
         text: impl Into<String>,
     ) -> acp::Result<v2::PromptResponse> {
-        let (tx, rx) = oneshot::channel();
-        let req = v2::PromptRequest::new(
+        self.send_prompt(v2::PromptRequest::new(
             session_id,
             vec![v2::ContentBlock::Text(v2::TextContent::new(text))],
-        );
+        ))
+        .await
+    }
+
+    /// Submit a structured prompt, including an optional idempotency key.
+    pub async fn send_prompt(&self, req: v2::PromptRequest) -> acp::Result<v2::PromptResponse> {
+        let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ClientCommand::SendPrompt { req, reply: tx })
             .map_err(|_| acp::Error::internal_error().data("v2 client connection closed"))?;
@@ -606,7 +680,7 @@ where
     let mut stop_reason = None;
     let mut background_work = Vec::new();
     let mut tool_calls = Vec::new();
-    let mut seen_tool_calls = std::collections::HashSet::new();
+    let mut completed = false;
 
     while let Some(ev) = events.recv().await {
         if let ClientEvent::SessionUpdate {
@@ -620,6 +694,7 @@ where
             match *update {
                 v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle)) => {
                     if observed_active {
+                        completed = true;
                         stop_reason = idle.stop_reason;
                         background_work = idle.background.unwrap_or_default();
                         break;
@@ -638,17 +713,15 @@ where
                         thoughts.push_str(&t.text);
                     }
                 }
-                v2::SessionUpdate::ToolCallUpdate(tc) => {
-                    // v2 folds creation + updates into upserts; keep one entry per call.
-                    if seen_tool_calls.insert(tc.tool_call_id.0.to_string()) {
-                        tool_calls.push(tc);
-                    }
-                }
+                v2::SessionUpdate::ToolCallUpdate(tc) if observed_active => tool_calls.push(tc),
                 _ => {}
             }
         }
     }
 
+    if !completed {
+        return Err(acp::Error::internal_error().data("connection lost before terminal idle"));
+    }
     let _ = client.close_session(session_id.clone()).await;
     let _ = client.close().await;
 

@@ -116,6 +116,7 @@ impl ActiveTurn {
 }
 
 struct CodexSessionState {
+    autonomous_turn: Option<String>,
     cwd: PathBuf,
     permission_mode: PermissionMode,
     effort: String,
@@ -537,8 +538,14 @@ async fn handle_server_notification(
                 }
                 return;
             }
-            if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
-                let _ = cx.notify_foreground_running(&SessionId::new(thread_id.to_owned()));
+            if let Some(session) = sessions.lock().await.get_mut(thread_id) {
+                session.autonomous_turn = params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _ = session
+                    .cx
+                    .notify_foreground_running(&SessionId::new(thread_id.to_owned()));
             }
         }
         "thread/goal/updated" => {
@@ -635,7 +642,13 @@ async fn handle_server_notification(
             };
             if let Some(turn) = completed {
                 let _ = turn.completion_tx.send(outcome);
-            } else if let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await {
+            } else if let Some(session) = sessions.lock().await.get_mut(thread_id)
+                && session.autonomous_turn.is_some()
+                && session.autonomous_turn.as_deref()
+                    == params.pointer("/turn/id").and_then(Value::as_str)
+            {
+                session.autonomous_turn = None;
+                let cx = &session.cx;
                 // Autonomous Persistent Mode turn finished -> return to Resting (`Idle` + live goal).
                 let v2_stop = match status {
                     "interrupted" => Some(v2::StopReason::Cancelled),
@@ -1054,6 +1067,7 @@ impl AgentBackend for CodexBackend {
         sessions.insert(
             thread_id.clone(),
             CodexSessionState {
+                autonomous_turn: None,
                 cwd: req.cwd.into_inner(),
                 permission_mode: self.config.base.permission_mode,
                 effort: initial_effort.clone(),
@@ -1102,6 +1116,7 @@ impl AgentBackend for CodexBackend {
         server.sessions.lock().await.insert(
             thread_id,
             CodexSessionState {
+                autonomous_turn: None,
                 cwd: req.cwd.into_inner(),
                 permission_mode: self.config.base.permission_mode,
                 effort: initial_effort.clone(),
@@ -1121,22 +1136,8 @@ impl AgentBackend for CodexBackend {
             s.cx = cx.clone();
             (s.cwd.clone(), s.permission_mode, s.effort.clone())
         });
-        if self.config.strict_mcp_config && session_meta.is_none() {
-            return Err(CoreError::SessionNotFound(thread_id).into());
-        }
-        let (cwd, mode, effort) = session_meta.unwrap_or_else(|| {
-            (
-                self.config.base.cwd.clone().unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-                }),
-                self.config.base.permission_mode,
-                self.config
-                    .base
-                    .effort
-                    .clone()
-                    .unwrap_or_else(|| "high".to_owned()),
-            )
-        });
+        let (cwd, mode, effort) =
+            session_meta.ok_or_else(|| CoreError::SessionNotFound(thread_id.clone()))?;
         let (approval_policy, _) = permission_mode_to_codex(mode);
 
         let (completion_tx, completion_rx) = oneshot::channel();
@@ -1204,8 +1205,85 @@ impl AgentBackend for CodexBackend {
         {
             turn.cancel = CancelState::Pending(server.next_id.fetch_add(1, Ordering::Relaxed));
             turn.interrupt_if_ready(thread, &server.process)?;
+        } else if let Some(turn_id) = server
+            .sessions
+            .lock()
+            .await
+            .get(thread)
+            .and_then(|s| s.autonomous_turn.clone())
+        {
+            server.process.send_json(&json!({
+                "jsonrpc":"2.0", "id": server.next_id.fetch_add(1, Ordering::Relaxed),
+                "method":"turn/interrupt", "params":{"threadId":thread, "turnId":turn_id},
+            }))?;
         }
         Ok(())
+    }
+
+    async fn close_session(&self, sid: &SessionId) -> acp::Result<()> {
+        let mut slot = self.server.lock().await;
+        let Some(server) = slot.as_ref() else {
+            return Ok(());
+        };
+        let id = sid.0.as_ref();
+        let session = server.sessions.lock().await.remove(id);
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let last = server.sessions.lock().await.is_empty();
+        // A dedicated process with no other sessions owns all remaining work.
+        if last && !self.config.use_daemon {
+            server.process.shutdown().await;
+            *slot = None;
+            return Ok(());
+        }
+
+        // A shared server survives close. The prompt task was detached, so take
+        // over its completion receiver. In particular do not unsubscribe before
+        // a pending turn/start has supplied the ID needed for turn/interrupt.
+        let completion = server.active_turns.lock().await.get_mut(id).map(|turn| {
+            let (tx, rx) = oneshot::channel();
+            turn.completion_tx = tx;
+            rx
+        });
+        let cleanup = async {
+            let has_live_goal = session.cx.background_items(sid).iter().any(|item| matches!(
+                item, v2::BackgroundWork::Other(goal)
+                    if goal.kind == CODEX_PERSISTENT_GOAL_KIND && goal.fields.get("status").is_some_and(|s| s == "active")
+            ));
+            // Even a failed pause should not skip the unsubscribe.
+            let mut pause = Ok(());
+            if has_live_goal {
+                pause = server
+                    .request(
+                        "thread/goal/set",
+                        json!({
+                            "threadId":id, "status":"paused", "origin":"automatic"
+                        }),
+                    )
+                    .await
+                    .map(|_| ());
+            }
+            if let Some(completion) = completion {
+                // All outcomes (including a failed start) mean the turn is over.
+                let _ = completion.await;
+            }
+            server
+                .request("thread/unsubscribe", json!({"threadId":id}))
+                .await?;
+            pause
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), cleanup).await;
+        server.active_turns.lock().await.remove(id);
+        server
+            .pending_requests
+            .lock()
+            .await
+            .retain(|_, pending| match pending {
+                PendingRequest::StartTurn(thread) => thread != id,
+                PendingRequest::Reply(tx, _) => !tx.is_closed(),
+            });
+        result.map_err(|_| acp::Error::internal_error().data("Codex session close timed out"))?
     }
 
     async fn set_config_option(

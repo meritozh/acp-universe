@@ -13,51 +13,92 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tracing::{debug, warn};
 
-use crate::LineObserver;
 use crate::acp::{
-    self, AcpAgent, AcpAgentConfig, Agent, Client, LineDirection,
+    self, AcpAgent, AcpAgentConfig, Agent, Client,
     v1::{ConnectionTo as V1Connection, Responder as V1Responder, schema as v1},
 };
 use crate::schema as v2;
 use crate::server::{AgentBackend, SessionContext};
+use crate::{HarnessKind, LineObserver};
 
 type V1Handle = V1Connection<Agent>;
 
-#[derive(Clone)]
 struct ActiveSession {
     ctx: SessionContext,
-    agent_msg_id: v2::MessageId,
-    thought_msg_id: v2::MessageId,
+    // session/load always streams history, even for a no-replay v2 resume.
+    replay: Option<bool>,
+    prefix: String,
+    ordinal: u64,
+    last_role: &'static str,
+}
+
+impl ActiveSession {
+    fn new(ctx: SessionContext, prefix: String, replay: Option<bool>) -> Self {
+        Self {
+            ctx,
+            prefix,
+            replay,
+            ordinal: 0,
+            last_role: "",
+        }
+    }
+
+    fn chunk(
+        &mut self,
+        role: &'static str,
+        chunk: &v1::ContentChunk,
+    ) -> acp::Result<v2::ContentChunk> {
+        // Keep upstream message boundaries. Legacy agents without message ids
+        // can only distinguish contiguous messages by role.
+        if self.last_role != role {
+            self.ordinal += 1;
+            self.last_role = role;
+        }
+        let id = chunk
+            .message_id
+            .as_ref()
+            .map(|id| id.0.to_string())
+            .unwrap_or_else(|| format!("{}-{role}-{}", self.prefix, self.ordinal));
+        Ok(
+            v2::ContentChunk::new(convert_json(&chunk.content)?, v2::MessageId::new(id))
+                .meta(chunk.meta.clone()),
+        )
+    }
+}
+
+struct Upstream {
+    conn: V1Handle,
+    init: v1::InitializeResponse,
 }
 
 type Registry = Arc<Mutex<HashMap<String, ActiveSession>>>;
 
 /// An [`AgentBackend`] backed by a native ACP v1 subprocess.
-pub struct V1RemoteBackend {
-    name: String,
+pub(crate) struct V1RemoteBackend {
+    kind: HarnessKind,
     config: AcpAgentConfig,
     observer: Option<LineObserver>,
     registry: Registry,
-    inner: tokio::sync::OnceCell<V1Handle>,
+    inner: tokio::sync::OnceCell<Upstream>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    seq: Arc<std::sync::atomic::AtomicU64>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl V1RemoteBackend {
     #[must_use]
-    pub fn new(
-        name: impl Into<String>,
+    pub(crate) fn new(
+        kind: HarnessKind,
         config: AcpAgentConfig,
         observer: Option<LineObserver>,
     ) -> Self {
         Self {
-            name: name.into(),
+            kind,
             config,
             observer,
             registry: Arc::new(Mutex::new(HashMap::new())),
             inner: tokio::sync::OnceCell::new(),
             driver: Mutex::new(None),
-            seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -65,27 +106,21 @@ impl V1RemoteBackend {
         self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn ensure_inner(&self) -> acp::Result<V1Handle> {
-        if let Some(handle) = self.inner.get() {
-            return Ok(handle.clone());
-        }
+    fn upstream(&self) -> acp::Result<&Upstream> {
+        self.inner.get().ok_or_else(acp::Error::invalid_request)
+    }
 
+    async fn start(&self) -> acp::Result<Upstream> {
         let agent = AcpAgent::new(self.config.clone());
-        let agent = if let Some(observer) = &self.observer {
-            let observer = observer.clone();
-            agent.with_debug(move |line, dir| {
-                tracing::trace!(target: "acp_core::native_v1", %line, ?dir, "v1 upstream line");
-                observer(line, dir);
-            })
+        let agent = if let Some(observer) = self.observer.clone() {
+            agent.with_debug(move |line, dir| observer(line, dir))
         } else {
-            agent.with_debug(|line, dir| {
-                tracing::trace!(target: "acp_core::native_v1", %line, ?dir, "v1 upstream line");
-            })
+            agent
         };
 
         let registry_notif = self.registry.clone();
         let registry_perm = self.registry.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<V1Handle, String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
         let driver = tokio::spawn(async move {
             let result = Client
@@ -98,29 +133,43 @@ impl V1RemoteBackend {
                     acp::on_receive_notification!(),
                 )
                 .on_receive_request(
-                    async move |req: v1::RequestPermissionRequest, responder, _cx| {
-                        handle_v1_permission(req, responder, &registry_perm).await
+                    async move |req: v1::RequestPermissionRequest, responder, cx: V1Handle| {
+                        let registry = registry_perm.clone();
+                        cx.spawn(
+                            async move { handle_v1_permission(req, responder, &registry).await },
+                        )
                     },
                     acp::on_receive_request!(),
                 )
                 .connect_with(agent, move |cx: V1Handle| async move {
                     let init = v1::InitializeRequest::new(acp::schema::ProtocolVersion::V1)
+                        .client_capabilities(
+                            v1::ClientCapabilities::new().session(
+                                v1::ClientSessionCapabilities::new().config_options(
+                                    v1::SessionConfigOptionsCapabilities::new()
+                                        .boolean(v1::BooleanConfigOptionCapabilities::new()),
+                                ),
+                            ),
+                        )
                         .client_info(v1::Implementation::new(
                             "acp-universe-v1-bridge",
                             env!("CARGO_PKG_VERSION"),
                         ));
-                    match cx.send_request(init).block_task().await {
-                        Ok(_) => {
-                            let _ = ready_tx.send(Ok(cx.clone()));
+                    let result = cx.send_request(init).block_task().await.and_then(|init| {
+                        if init.protocol_version != acp::schema::ProtocolVersion::V1 {
+                            return Err(
+                                acp::Error::invalid_params().data("upstream did not select ACP v1")
+                            );
                         }
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err.to_string()));
-                            return Err(err);
-                        }
+                        Ok(Upstream {
+                            conn: cx.clone(),
+                            init,
+                        })
+                    });
+                    let ready = result.is_ok();
+                    if ready_tx.send(result).is_ok() && ready {
+                        cx.incoming_closed().await;
                     }
-                    // Keep the v1 connection (and subprocess) alive until aborted.
-                    std::future::pending::<()>().await;
-                    #[allow(unreachable_code)]
                     Ok(())
                 })
                 .await;
@@ -131,14 +180,9 @@ impl V1RemoteBackend {
 
         *self.driver.lock().expect("driver lock poisoned") = Some(driver);
 
-        let handle = ready_rx
+        ready_rx
             .await
-            .map_err(|_| {
-                acp::Error::internal_error().data("v1 upstream driver exited during init")
-            })?
-            .map_err(|e| acp::Error::internal_error().data(format!("v1 initialize failed: {e}")))?;
-        let _ = self.inner.set(handle.clone());
-        Ok(handle)
+            .map_err(|_| acp::Error::internal_error().data("v1 upstream exited during init"))?
     }
 }
 
@@ -152,16 +196,15 @@ impl Drop for V1RemoteBackend {
 
 fn handle_v1_notification(notif: v1::SessionNotification, registry: &Registry) {
     let sid = notif.session_id.0.to_string();
-    let Some(active) = registry
-        .lock()
-        .expect("registry poisoned")
-        .get(&sid)
-        .cloned()
-    else {
+    let mut sessions = registry.lock().expect("registry poisoned");
+    let Some(active) = sessions.get_mut(&sid) else {
         debug!(%sid, "dropping v1 notification for unknown session");
         return;
     };
-    let update = match convert_update(&notif.update, &active) {
+    if active.replay == Some(false) {
+        return;
+    }
+    let update = match convert_update(&notif.update, active) {
         Ok(update) => update,
         Err(err) => {
             warn!(%err, "failed converting v1 session update");
@@ -185,9 +228,17 @@ async fn handle_v1_permission(
             .lock()
             .expect("registry poisoned")
             .get(&sid)
-            .cloned();
+            .filter(|s| s.replay.is_none())
+            .map(|s| s.ctx.clone());
         match active {
-            Some(active) => active.ctx.request_permission(v2_req).await?,
+            Some(ctx) => match ctx.request_permission(v2_req).await {
+                Ok(resp) => resp,
+                Err(_) => {
+                    return responder.respond(v1::RequestPermissionResponse::new(
+                        v1::RequestPermissionOutcome::Cancelled,
+                    ));
+                }
+            },
             None => v2::RequestPermissionResponse::new(v2::RequestPermissionOutcome::Cancelled(
                 v2::CancelledPermissionOutcome::new(),
             )),
@@ -201,28 +252,134 @@ async fn handle_v1_permission(
 #[async_trait]
 impl AgentBackend for V1RemoteBackend {
     fn info(&self) -> v2::Implementation {
-        v2::Implementation::new(self.name.clone(), env!("CARGO_PKG_VERSION"))
-            .title(format!("{} (ACP v1 upstream)", self.name))
+        if let Some(info) = self.inner.get().and_then(|up| up.init.agent_info.as_ref()) {
+            return v2::Implementation::new(info.name.clone(), info.version.clone())
+                .title(info.title.clone())
+                .meta(info.meta.clone());
+        }
+        v2::Implementation::new(self.kind.display_name(), env!("CARGO_PKG_VERSION"))
     }
 
     fn capabilities(&self) -> v2::AgentCapabilities {
-        v2::AgentCapabilities::new().session(
-            v2::SessionCapabilities::new()
-                .prompt(
-                    v2::PromptCapabilities::new()
-                        .image(v2::PromptImageCapabilities::new())
-                        .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
-                )
-                .mcp(
-                    v2::McpCapabilities::new()
-                        .stdio(v2::McpStdioCapabilities::new())
-                        .http(v2::McpHttpCapabilities::new()),
-                ),
-        )
+        let Some(up) = self.inner.get() else {
+            return v2::AgentCapabilities::new();
+        };
+        let caps = &up.init.agent_capabilities;
+        let prompt = &caps.prompt_capabilities;
+        let mut meta = caps.meta.clone().unwrap_or_default();
+        // v2 requires both login and logout when authMethods is nonempty.
+        // Keep login-only upstream descriptors discoverable without claiming logout.
+        if !up.init.auth_methods.is_empty() && caps.auth.logout.is_none() {
+            meta.insert(
+                "acpUniverse/upstreamAuthMethods".into(),
+                serde_json::json!(up.init.auth_methods),
+            );
+        }
+        let session = v2::SessionCapabilities::new()
+            .prompt(
+                v2::PromptCapabilities::new()
+                    .image(prompt.image.then(v2::PromptImageCapabilities::new))
+                    .audio(prompt.audio.then(v2::PromptAudioCapabilities::new))
+                    .embedded_context(
+                        prompt
+                            .embedded_context
+                            .then(v2::PromptEmbeddedContextCapabilities::new),
+                    )
+                    .meta(prompt.meta.clone()),
+            )
+            .mcp(
+                v2::McpCapabilities::new()
+                    .stdio(v2::McpStdioCapabilities::new())
+                    .http(
+                        caps.mcp_capabilities
+                            .http
+                            .then(v2::McpHttpCapabilities::new),
+                    )
+                    .meta(caps.mcp_capabilities.meta.clone()),
+            )
+            .meta(caps.session_capabilities.meta.clone());
+        v2::AgentCapabilities::new()
+            .session(session)
+            .meta((!meta.is_empty()).then_some(meta))
+    }
+
+    fn auth_methods(&self) -> Vec<v2::AuthMethod> {
+        let Some(up) = self.inner.get() else {
+            return vec![];
+        };
+        if up.init.agent_capabilities.auth.logout.is_none() {
+            return vec![];
+        }
+        up.init
+            .auth_methods
+            .iter()
+            .filter_map(|method| match method {
+                v1::AuthMethod::Agent(m) => Some(v2::AuthMethod::Agent(
+                    v2::AuthMethodAgent::new(m.id.0.to_string(), m.name.clone())
+                        .description(m.description.clone())
+                        .meta(m.meta.clone()),
+                )),
+                v1::AuthMethod::Terminal(m) => Some(v2::AuthMethod::Terminal(
+                    v2::AuthMethodTerminal::new(m.id.0.to_string(), m.name.clone())
+                        .description(m.description.clone())
+                        .args(m.args.clone())
+                        .env(
+                            m.env
+                                .iter()
+                                .map(|(k, v)| v2::EnvVariable::new(k.clone(), v.clone()))
+                                .collect(),
+                        )
+                        .meta(m.meta.clone()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn login(&self, req: v2::LoginAuthRequest) -> acp::Result<v2::LoginAuthResponse> {
+        let up = self.upstream()?;
+        let methods = self.auth_methods();
+        if methods.is_empty() {
+            return Err(acp::Error::method_not_found());
+        }
+        if !methods
+            .iter()
+            .any(|m| matches!(m, v2::AuthMethod::Agent(a) if a.method_id == req.method_id))
+        {
+            return Err(acp::Error::invalid_params().data("unknown login method"));
+        }
+        let resp = up
+            .conn
+            .send_request(v1::AuthenticateRequest::new(req.method_id.0.to_string()).meta(req.meta))
+            .block_task()
+            .await?;
+        Ok(v2::LoginAuthResponse::new().meta(resp.meta))
+    }
+
+    async fn logout(&self, req: v2::LogoutAuthRequest) -> acp::Result<v2::LogoutAuthResponse> {
+        let up = self.upstream()?;
+        if self.auth_methods().is_empty() {
+            return Err(acp::Error::method_not_found());
+        }
+        let resp = up
+            .conn
+            .send_request(v1::LogoutRequest::new().meta(req.meta))
+            .block_task()
+            .await?;
+        Ok(v2::LogoutAuthResponse::new().meta(resp.meta))
     }
 
     async fn initialize(&self) -> acp::Result<()> {
-        self.ensure_inner().await.map(|_| ())
+        self.inner
+            .get_or_try_init(|| self.start())
+            .await
+            .map(|_| ())
+    }
+
+    fn supports_replay(&self) -> bool {
+        self.inner
+            .get()
+            .is_some_and(|up| up.init.agent_capabilities.load_session)
     }
 
     async fn new_session(
@@ -230,37 +387,25 @@ impl AgentBackend for V1RemoteBackend {
         req: v2::NewSessionRequest,
         cx: SessionContext,
     ) -> acp::Result<v2::NewSessionResponse> {
-        let conn = self.ensure_inner().await?;
-        let cwd = req.cwd.0.clone();
-        let mcp: Vec<v1::McpServer> = req
-            .mcp_servers
-            .iter()
-            .filter_map(|s| convert_json(s).ok())
-            .collect();
-        let v1_req = v1::NewSessionRequest::new(cwd).mcp_servers(mcp);
-        let v1_resp = conn.send_request(v1_req).block_task().await?;
-        let sid = v1_resp.session_id.0.to_string();
-
+        let up = self.upstream()?;
+        let mcp = mcp_servers(req.mcp_servers, &up.init.agent_capabilities)?;
+        let request = v1::NewSessionRequest::new(req.cwd.0)
+            .mcp_servers(mcp)
+            .meta(req.meta);
+        let resp = up.conn.send_request(request).block_task().await?;
+        let sid = resp.session_id.0.to_string();
+        let options = resp
+            .config_options
+            .as_deref()
+            .map(convert_config_options)
+            .transpose()?;
         self.registry.lock().unwrap().insert(
             sid.clone(),
-            ActiveSession {
-                ctx: cx,
-                agent_msg_id: v2::MessageId::new(format!("v1-agent-{}-{}", sid, self.next_seq())),
-                thought_msg_id: v2::MessageId::new(format!(
-                    "v1-thought-{}-{}",
-                    sid,
-                    self.next_seq()
-                )),
-            },
+            ActiveSession::new(cx, format!("new-{}", self.next_seq()), None),
         );
-
-        let mut resp = v2::NewSessionResponse::new(v2::SessionId::new(sid));
-        if let Some(opts) = v1_resp.config_options.as_deref()
-            && let Ok(opts) = convert_config_options(opts)
-        {
-            resp = resp.config_options(opts);
-        }
-        Ok(resp)
+        Ok(v2::NewSessionResponse::new(v2::SessionId::new(sid))
+            .config_options(options.unwrap_or_default())
+            .meta(resp.meta))
     }
 
     async fn resume_session(
@@ -268,31 +413,68 @@ impl AgentBackend for V1RemoteBackend {
         req: v2::ResumeSessionRequest,
         cx: SessionContext,
     ) -> acp::Result<v2::ResumeSessionResponse> {
-        let conn = self.ensure_inner().await?;
+        let up = self.upstream()?;
+        let caps = &up.init.agent_capabilities;
+        let mcp = mcp_servers(req.mcp_servers, caps)?;
         let sid = req.session_id.0.to_string();
-        let cwd = req.cwd.0.clone();
-        let mcp: Vec<v1::McpServer> = req
-            .mcp_servers
-            .iter()
-            .filter_map(|s| convert_json(s).ok())
-            .collect();
-        let v1_req =
-            v1::LoadSessionRequest::new(v1::SessionId::new(sid.clone()), cwd).mcp_servers(mcp);
-        let _ = conn.send_request(v1_req).block_task().await?;
-
-        self.registry.lock().unwrap().insert(
+        let id = v1::SessionId::new(sid.clone());
+        let replay = req.replay_from.is_some();
+        let previous = self.registry.lock().unwrap().insert(
             sid.clone(),
-            ActiveSession {
-                ctx: cx,
-                agent_msg_id: v2::MessageId::new(format!("v1-agent-{}-{}", sid, self.next_seq())),
-                thought_msg_id: v2::MessageId::new(format!(
-                    "v1-thought-{}-{}",
-                    sid,
-                    self.next_seq()
-                )),
-            },
+            ActiveSession::new(cx, "history".into(), Some(replay)),
         );
-        Ok(v2::ResumeSessionResponse::new())
+        let result = async {
+            let (options, meta) = if !replay && caps.session_capabilities.resume.is_some() {
+                let request = v1::ResumeSessionRequest::new(id, req.cwd.0)
+                    .mcp_servers(mcp)
+                    .meta(req.meta);
+                let resp = up.conn.send_request(request).block_task().await?;
+                (resp.config_options, resp.meta)
+            } else if caps.load_session {
+                let request = v1::LoadSessionRequest::new(id, req.cwd.0)
+                    .mcp_servers(mcp)
+                    .meta(req.meta);
+                let resp = up.conn.send_request(request).block_task().await?;
+                (resp.config_options, resp.meta)
+            } else {
+                return Err(acp::Error::invalid_params().data("upstream cannot resume sessions"));
+            };
+            let options = options.as_deref().map(convert_config_options).transpose()?;
+            Ok(v2::ResumeSessionResponse::new()
+                .config_options(options.unwrap_or_default())
+                .meta(meta))
+        }
+        .await;
+        let mut registry = self.registry.lock().unwrap();
+        if result.is_ok() {
+            if let Some(active) = registry.get_mut(&sid) {
+                active.replay = None;
+            }
+        } else if let Some(old) = previous {
+            registry.insert(sid, old);
+        } else {
+            registry.remove(&sid);
+        }
+        result
+    }
+
+    fn validate_prompt(&self, req: &v2::PromptRequest) -> acp::Result<()> {
+        let caps = &self.upstream()?.init.agent_capabilities.prompt_capabilities;
+        for block in &req.prompt {
+            let supported = match block {
+                v2::ContentBlock::Text(_) | v2::ContentBlock::ResourceLink(_) => true,
+                v2::ContentBlock::Image(_) => caps.image,
+                v2::ContentBlock::Audio(_) => caps.audio,
+                v2::ContentBlock::Resource(_) => caps.embedded_context,
+                _ => false,
+            };
+            if !supported {
+                return Err(
+                    acp::Error::invalid_params().data("unsupported upstream prompt content")
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn prompt(
@@ -300,41 +482,58 @@ impl AgentBackend for V1RemoteBackend {
         req: v2::PromptRequest,
         cx: SessionContext,
     ) -> acp::Result<v2::StopReason> {
-        let conn = self.ensure_inner().await?;
-        let sid = req.session_id.0.to_string();
-
-        // Re-register with turn-scoped message ids so streamed chunks share one id.
-        self.registry.lock().unwrap().insert(
-            sid.clone(),
-            ActiveSession {
-                ctx: cx,
-                agent_msg_id: v2::MessageId::new(format!("v1-agent-{}-{}", sid, self.next_seq())),
-                thought_msg_id: v2::MessageId::new(format!(
-                    "v1-thought-{}-{}",
-                    sid,
-                    self.next_seq()
-                )),
-            },
-        );
-
-        let blocks: Vec<v1::ContentBlock> = req
+        let up = self.upstream()?;
+        let blocks = req
             .prompt
             .iter()
-            .filter_map(|b| convert_json(b).ok())
-            .collect();
-        let v1_req = v1::PromptRequest::new(v1::SessionId::new(sid), blocks);
-        let v1_resp = conn.send_request(v1_req).block_task().await?;
-        Ok(
-            convert_json::<v1::StopReason, v2::StopReason>(&v1_resp.stop_reason)
-                .unwrap_or(v2::StopReason::EndTurn),
-        )
+            .map(convert_json)
+            .collect::<acp::Result<Vec<v1::ContentBlock>>>()?;
+        let sid = req.session_id.0.to_string();
+        {
+            let mut sessions = self.registry.lock().unwrap();
+            let session = sessions
+                .get_mut(&sid)
+                .ok_or_else(|| v2::Error::session_not_found(req.session_id))?;
+            *session = ActiveSession::new(cx, format!("turn-{}", self.next_seq()), None);
+        }
+        let request = v1::PromptRequest::new(v1::SessionId::new(sid), blocks).meta(req.meta);
+        let resp = up.conn.send_request(request).block_task().await?;
+        Ok(match resp.stop_reason {
+            v1::StopReason::EndTurn => v2::StopReason::EndTurn,
+            v1::StopReason::Cancelled => v2::StopReason::Cancelled,
+            v1::StopReason::Refusal => v2::StopReason::Refusal,
+            v1::StopReason::MaxTokens => v2::StopReason::MaxTokens,
+            v1::StopReason::MaxTurnRequests => v2::StopReason::MaxTurnRequests,
+            _ => return Err(acp::Error::internal_error().data("unsupported upstream stop reason")),
+        })
     }
 
     async fn cancel(&self, notif: v2::CancelSessionNotification) -> acp::Result<()> {
-        let conn = self.ensure_inner().await?;
-        let v1_notif =
-            v1::CancelNotification::new(v1::SessionId::new(notif.session_id.0.to_string()));
-        conn.send_notification(v1_notif)
+        self.upstream()?
+            .conn
+            .send_notification(v1::CancelNotification::new(v1::SessionId::new(
+                notif.session_id.0.to_string(),
+            )))
+    }
+
+    async fn close_session(&self, sid: &v2::SessionId) -> acp::Result<()> {
+        self.registry.lock().unwrap().remove(sid.0.as_ref());
+        let up = self.upstream()?;
+        if up
+            .init
+            .agent_capabilities
+            .session_capabilities
+            .close
+            .is_some()
+        {
+            up.conn
+                .send_request(v1::CloseSessionRequest::new(v1::SessionId::new(
+                    sid.0.to_string(),
+                )))
+                .block_task()
+                .await?;
+        }
+        Ok(())
     }
 
     async fn set_config_option(
@@ -342,18 +541,35 @@ impl AgentBackend for V1RemoteBackend {
         req: v2::SetSessionConfigOptionRequest,
         _cx: SessionContext,
     ) -> acp::Result<v2::SetSessionConfigOptionResponse> {
-        let conn = self.ensure_inner().await?;
+        let conn = &self.upstream()?.conn;
         let sid = req.session_id.0.to_string();
         let config_id = req.config_id.0.to_string();
-        let value: v1::SessionConfigOptionValue = convert_json(&req.value)?;
+        let value = match req.value {
+            _ if config_id == "ultracode" => {
+                return Err(acp::Error::invalid_params().data("ultracode is Claude only"));
+            }
+            v2::SessionConfigOptionValue::Id { value }
+                if config_id == "thought_level" && &*value.0 == "persistent" =>
+            {
+                return Err(acp::Error::invalid_params().data("persistent is Codex only"));
+            }
+            v2::SessionConfigOptionValue::Id { value } => {
+                v1::SessionConfigOptionValue::value_id(value.0.to_string())
+            }
+            v2::SessionConfigOptionValue::Boolean { value } => {
+                v1::SessionConfigOptionValue::boolean(value)
+            }
+            _ => return Err(acp::Error::invalid_params().data("unsupported config value")),
+        };
         let v1_req = v1::SetSessionConfigOptionRequest::new(
             v1::SessionId::new(sid),
             v1::SessionConfigId::new(config_id),
             value,
-        );
+        )
+        .meta(req.meta);
         let v1_resp = conn.send_request(v1_req).block_task().await?;
-        let options = convert_config_options(&v1_resp.config_options).unwrap_or_default();
-        Ok(v2::SetSessionConfigOptionResponse::new(options))
+        let options = convert_config_options(&v1_resp.config_options)?;
+        Ok(v2::SetSessionConfigOptionResponse::new(options).meta(v1_resp.meta))
     }
 
     async fn ext_request(
@@ -362,7 +578,13 @@ impl AgentBackend for V1RemoteBackend {
         params: serde_json::Value,
         _cx: SessionContext,
     ) -> acp::Result<serde_json::Value> {
-        let conn = self.ensure_inner().await?;
+        let conn = &self.upstream()?.conn;
+        if method.starts_with("_codex/")
+            || method.starts_with("_anthropic/")
+            || (method.starts_with("_x.ai/") && self.kind != HarnessKind::Grok)
+        {
+            return Err(acp::Error::method_not_found());
+        }
         let msg = acp::UntypedMessage::new(method, params)?;
         conn.send_request(msg).block_task().await
     }
@@ -375,33 +597,114 @@ fn convert_json<S: serde::Serialize, D: serde::de::DeserializeOwned>(src: &S) ->
         .map_err(|e| acp::Error::internal_error().data(format!("v1/v2 deserialize: {e}")))
 }
 
+fn mcp_servers(
+    servers: Vec<v2::McpServer>,
+    caps: &v1::AgentCapabilities,
+) -> acp::Result<Vec<v1::McpServer>> {
+    // Empty collections are omitted by v2 but required on the v1 wire.
+    let mut seen = std::collections::HashSet::new();
+    servers
+        .into_iter()
+        .map(|server| {
+            let name = crate::mcp_server_name(&server).ok_or_else(acp::Error::invalid_params)?;
+            if !seen.insert(name.to_owned()) {
+                return Err(acp::Error::invalid_params().data("duplicate MCP server"));
+            }
+            match server {
+                v2::McpServer::Stdio(s) => Ok(v1::McpServer::Stdio(
+                    v1::McpServerStdio::new(s.name, s.command.0)
+                        .args(s.args)
+                        .env(
+                            s.env
+                                .into_iter()
+                                .map(|e| v1::EnvVariable::new(e.name, e.value).meta(e.meta))
+                                .collect(),
+                        )
+                        .meta(s.meta),
+                )),
+                v2::McpServer::Http(s) if caps.mcp_capabilities.http => Ok(v1::McpServer::Http(
+                    v1::McpServerHttp::new(s.name, s.url)
+                        .headers(
+                            s.headers
+                                .into_iter()
+                                .map(|h| v1::HttpHeader::new(h.name, h.value).meta(h.meta))
+                                .collect(),
+                        )
+                        .meta(s.meta),
+                )),
+                _ => Err(acp::Error::invalid_params().data("unsupported MCP transport")),
+            }
+        })
+        .collect()
+}
+
 fn convert_config_options(
-    v1_opts: &[v1::SessionConfigOption],
+    opts: &[v1::SessionConfigOption],
 ) -> acp::Result<Vec<v2::SessionConfigOption>> {
-    v1_opts
-        .iter()
-        .map(convert_json)
-        .collect::<acp::Result<Vec<_>>>()
+    opts.iter()
+        .filter(|opt| &*opt.id.0 != "ultracode")
+        .map(|opt| {
+            let kind = match &opt.kind {
+                v1::SessionConfigKind::Select(select) => {
+                    let options = match &select.options {
+                        v1::SessionConfigSelectOptions::Ungrouped(items) => {
+                            v2::SessionConfigSelectOptions::Ungrouped(convert_json(items)?)
+                        }
+                        v1::SessionConfigSelectOptions::Grouped(groups) => {
+                            v2::SessionConfigSelectOptions::Grouped(
+                                groups
+                                    .iter()
+                                    .map(|g| {
+                                        Ok(v2::SessionConfigSelectGroup::new(
+                                            g.group.0.to_string(),
+                                            g.name.clone(),
+                                            convert_json(&g.options)?,
+                                        )
+                                        .meta(g.meta.clone()))
+                                    })
+                                    .collect::<acp::Result<_>>()?,
+                            )
+                        }
+                        _ => return Err(acp::Error::invalid_params()),
+                    };
+                    v2::SessionConfigKind::Select(v2::SessionConfigSelect::new(
+                        select.current_value.0.to_string(),
+                        options,
+                    ))
+                }
+                v1::SessionConfigKind::Boolean(b) => {
+                    v2::SessionConfigKind::Boolean(v2::SessionConfigBoolean::new(b.current_value))
+                }
+                _ => return Err(acp::Error::invalid_params()),
+            };
+            Ok(
+                v2::SessionConfigOption::new(opt.id.0.to_string(), opt.name.clone(), kind)
+                    .description(opt.description.clone())
+                    .category(
+                        opt.category
+                            .as_ref()
+                            .map(convert_json::<_, v2::SessionConfigOptionCategory>)
+                            .transpose()?,
+                    )
+                    .meta(opt.meta.clone()),
+            )
+        })
+        .collect()
 }
 
 fn convert_update(
     update: &v1::SessionUpdate,
-    active: &ActiveSession,
+    active: &mut ActiveSession,
 ) -> acp::Result<v2::SessionUpdate> {
     Ok(match update {
+        v1::SessionUpdate::UserMessageChunk(chunk) => {
+            v2::SessionUpdate::UserMessageChunk(active.chunk("user", chunk)?)
+        }
         v1::SessionUpdate::AgentMessageChunk(chunk) => {
-            let block: v2::ContentBlock = convert_json(&chunk.content)?;
-            v2::SessionUpdate::AgentMessageChunk(v2::ContentChunk::new(
-                block,
-                active.agent_msg_id.clone(),
-            ))
+            v2::SessionUpdate::AgentMessageChunk(active.chunk("agent", chunk)?)
         }
         v1::SessionUpdate::AgentThoughtChunk(chunk) => {
-            let block: v2::ContentBlock = convert_json(&chunk.content)?;
-            v2::SessionUpdate::AgentThoughtChunk(v2::ContentChunk::new(
-                block,
-                active.thought_msg_id.clone(),
-            ))
+            v2::SessionUpdate::AgentThoughtChunk(active.chunk("thought", chunk)?)
         }
         v1::SessionUpdate::ToolCall(tc) => {
             let upd: v2::ToolCallUpdate = convert_json(tc)?;
@@ -415,18 +718,14 @@ fn convert_update(
             let entries: Vec<v2::PlanEntry> = plan
                 .entries
                 .iter()
-                .filter_map(|e| convert_json(e).ok())
-                .collect();
+                .map(convert_json)
+                .collect::<acp::Result<_>>()?;
             v2::SessionUpdate::PlanUpdate(v2::PlanUpdate::new(v2::PlanUpdateContent::Items(
                 v2::PlanItems::new(v2::PlanId::new("default"), entries),
             )))
         }
         v1::SessionUpdate::ConfigOptionUpdate(cfg) => {
-            let opts: Vec<v2::SessionConfigOption> = cfg
-                .config_options
-                .iter()
-                .filter_map(|o| convert_json(o).ok())
-                .collect();
+            let opts = convert_config_options(&cfg.config_options)?;
             v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(opts))
         }
         other => convert_json(other)?,
@@ -446,17 +745,17 @@ fn permission_req_v1_to_v2(
     let options: Vec<v2::PermissionOption> = req
         .options
         .iter()
-        .filter_map(|o| convert_json(o).ok())
-        .collect();
-    let mut out = v2::RequestPermissionRequest::new(
+        .map(convert_json)
+        .collect::<acp::Result<_>>()?;
+    let out = v2::RequestPermissionRequest::new(
         v2::SessionId::new(req.session_id.0.to_string()),
         title,
         options,
     );
-    if let Ok(tc) = convert_json::<v1::ToolCallUpdate, v2::ToolCallUpdate>(&req.tool_call) {
-        out = out.subject(v2::RequestPermissionSubject::from(tc));
-    }
-    Ok(out)
+    let tc = convert_json::<_, v2::ToolCallUpdate>(&req.tool_call)?;
+    Ok(out
+        .subject(v2::RequestPermissionSubject::from(tc))
+        .meta(req.meta.clone()))
 }
 
 fn permission_resp_v2_to_v1(resp: &v2::RequestPermissionResponse) -> v1::RequestPermissionResponse {
@@ -469,7 +768,3 @@ fn permission_resp_v2_to_v1(resp: &v2::RequestPermissionResponse) -> v1::Request
         _ => v1::RequestPermissionResponse::new(v1::RequestPermissionOutcome::Cancelled),
     }
 }
-
-// Keep LineDirection import used for the observer closure signature clarity.
-#[allow(dead_code)]
-fn _assert_dir(_: LineDirection) {}

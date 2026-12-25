@@ -8,10 +8,9 @@
 use std::path::PathBuf;
 
 use acp_core::acp::{self, AcpAgentConfig, Client, ConnectTo};
-use acp_core::native_v1::V1RemoteBackend;
 use acp_core::{
-    BackendAgent, HarnessConfig, HarnessHealth, HarnessKind, LineObserver, NativeAcpBridge,
-    PermissionMode, probe_harness,
+    HarnessConfig, HarnessHealth, HarnessKind, LineObserver, NativeAcpBridge, PermissionMode,
+    probe_harness,
 };
 use serde::{Deserialize, Serialize};
 
@@ -180,11 +179,10 @@ impl Default for AntigravityBridge {
 
 impl ConnectTo<Client> for AntigravityBridge {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        // `agy acp` currently negotiates ACP v1 upstream; present v2 and translate.
-        let config = self.bridge.agent_config().clone();
-        let observer = self.bridge.observer();
-        let backend = V1RemoteBackend::new("Google Antigravity", config, observer);
-        BackendAgent::new(backend).connect_to(client).await
+        if self.config.base.effort.as_deref() == Some("persistent") {
+            return Err(acp::Error::invalid_params().data("persistent is Codex only"));
+        }
+        self.bridge.connect_to(client).await
     }
 }
 

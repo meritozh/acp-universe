@@ -589,6 +589,14 @@ impl AgentBackend for ClaudeBackend {
         Ok(ResumeSessionResponse::new().config_options(claude_config_options(&effort, ultracode)))
     }
 
+    async fn close_session(&self, sid: &SessionId) -> acp::Result<()> {
+        let session = self.sessions.lock().await.remove(sid.0.as_ref());
+        if let Some(session) = session {
+            session.process.shutdown().await;
+        }
+        Ok(())
+    }
+
     async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<StopReason> {
         let session_id = req.session_id.0.to_string();
         let session = self
@@ -602,6 +610,9 @@ impl AgentBackend for ClaudeBackend {
         let (completion_tx, completion_rx) = oneshot::channel();
         {
             let mut active = session.active_turn.lock().await;
+            if active.is_some() {
+                return Err(acp::Error::invalid_params().data("Claude session is busy"));
+            }
             *active = Some(ActiveTurnState {
                 cx,
                 completion_tx: Some(completion_tx),
@@ -817,6 +828,9 @@ impl Default for ClaudeAgent {
 
 impl ConnectTo<Client> for ClaudeAgent {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
+        if self.config.base.effort.as_deref() == Some("persistent") {
+            return Err(acp::Error::invalid_params().data("persistent is Codex only"));
+        }
         // Each connection owns its backend, even when the agent is cloned.
         struct Disconnect(Arc<ClaudeBackend>);
         impl Drop for Disconnect {

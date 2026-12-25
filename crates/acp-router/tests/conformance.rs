@@ -159,7 +159,11 @@ async fn in_process_conformance_approve_and_reject() {
 
     assert_eq!(res.text, "approved:ping");
     assert_eq!(res.thoughts, "thinking...");
-    assert_eq!(res.tool_calls.len(), 1);
+    assert_eq!(res.tool_calls.len(), 2);
+    assert_eq!(
+        res.tool_calls[1].status.value(),
+        Some(&v2::ToolCallStatus::Completed)
+    );
     assert_eq!(res.stop_reason, Some(v2::StopReason::EndTurn));
 
     // 2. AutoRejectPolicy path
@@ -790,7 +794,15 @@ for line in sys.stdin:
 
     assert_eq!(res.session_id.0.as_ref(), "th_mock_1");
     assert_eq!(res.thoughts, "checking...");
-    assert_eq!(res.tool_calls.len(), 1);
+    assert_eq!(res.tool_calls.len(), 2);
+    assert_eq!(
+        res.tool_calls[1].status.value(),
+        Some(&v2::ToolCallStatus::Completed)
+    );
+    assert_eq!(
+        res.tool_calls[1].raw_output.value().unwrap()["aggregatedOutput"],
+        "hi\n"
+    );
     assert_eq!(res.tool_calls[0].tool_call_id.0.as_ref(), "cmd_1");
     assert_eq!(res.text, "codex-ok:accept");
     assert_eq!(res.stop_reason, Some(v2::StopReason::EndTurn));
@@ -1543,4 +1555,213 @@ for line in sys.stdin:
     let _ = client.close_session(sid).await;
     let _ = client.close().await;
     let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+#[tokio::test]
+async fn native_v1_bridge_preserves_sessions_capabilities_and_outcomes() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let bin = write_executable_script("mock-native-v1", include_str!("native_v1.py"));
+        for kind in [acp_core::HarnessKind::Grok, acp_core::HarnessKind::Antigravity] {
+            let agent = acp_router::HarnessRegistry::build(kind, HarnessConfig::new().with_binary(&bin));
+            let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new()).await.unwrap();
+            let init = client.initialize_response();
+            assert_eq!(init.info.version, "42");
+            assert_eq!(init.auth_methods[0].method_id().0.as_ref(), "login");
+            assert_eq!(init.capabilities.meta.as_ref().unwrap()["vendor/example"], true);
+            let prompt = init.capabilities.session.as_ref().unwrap().prompt.as_ref().unwrap();
+            assert!(prompt.audio.is_some() && prompt.image.is_none());
+            assert!(client.login("unknown").await.is_err());
+            client.login("login").await.unwrap();
+            client.logout().await.unwrap();
+            let servers = parse_mcp_servers(r#"[
+                {"name":"a","type":"stdio","command":"/bin/echo"},
+                {"name":"b","type":"stdio","command":"/bin/echo","args":["arg"]},
+                {"name":"c","type":"http","url":"https://example.invalid/mcp"},
+                {"name":"d","type":"stdio","command":"/bin/echo","args":["arg"],"env":[{"name":"VAR","value":"1"}]}
+            ]"#).unwrap();
+            let duplicate = vec![servers[0].clone(), servers[0].clone()];
+            assert_eq!(client.new_session("/tmp", duplicate).await.unwrap_err().code, acp::ErrorCode::INVALID_PARAMS);
+            let new = client.new_session_with_response("/tmp", servers.clone()).await.unwrap();
+            let sid = new.session_id;
+            assert_eq!(new.config_options[0].config_id.0.as_ref(), "mode");
+            let cfg = client.set_config_option(sid.clone(), "mode", "one").await.unwrap();
+            assert_eq!(cfg.config_options, new.config_options);
+            assert_eq!(client.set_claude_ultracode(sid.clone(), true).await.unwrap_err().code, acp::ErrorCode::INVALID_PARAMS);
+            assert_eq!(client.set_thought_level(sid.clone(), "persistent").await.unwrap_err().code, acp::ErrorCode::INVALID_PARAMS);
+            assert!(client.set_codex_goal(&sid, "foreign", None).await.is_err());
+            for (text, reason) in [
+                ("cancelled", v2::StopReason::Cancelled),
+                ("refusal", v2::StopReason::Refusal),
+                ("max_tokens", v2::StopReason::MaxTokens),
+                ("max_turn_requests", v2::StopReason::MaxTurnRequests),
+                ("end_turn", v2::StopReason::EndTurn),
+                ("permission", v2::StopReason::EndTurn),
+            ] {
+                client.send_prompt_text(sid.clone(), text).await.unwrap();
+                assert_eq!(terminal_stop(&mut events, &sid).await, Some(reason));
+            }
+            client.close_session(sid.clone()).await.unwrap();
+            assert_eq!(client.ext_request("_test/closed", serde_json::json!({})).await.unwrap()["closed"],serde_json::json!(["s1"]));
+            assert!(client.send_prompt_text(sid, "closed").await.is_err());
+            let replay = |id: &str| v2::ResumeSessionRequest::new(id.to_owned(), "/tmp")
+                .mcp_servers(servers.clone()).replay_from(v2::ReplayFrom::Start(v2::ReplayFromStart::new()));
+            assert!(client.resume_session_with_request(replay("failed")).await.is_err());
+            assert!(client.list_sessions(None).await.unwrap().is_empty());
+            let restored = client.resume_session_with_request(replay("past")).await.unwrap();
+            assert_eq!(restored.config_options, new.config_options);
+            let mut history = Vec::new();
+            let mut markers = 0;
+            loop {
+                if let ClientEvent::SessionUpdate{session_id,update} = events.recv().await.unwrap()
+                    && session_id.0.as_ref() == "past" {
+                    match *update {
+                        v2::SessionUpdate::UserMessageChunk(chunk) | v2::SessionUpdate::AgentMessageChunk(chunk) => {
+                            assert_eq!(markers, 0);
+                            history.push(chunk.message_id);
+                        }
+                        v2::SessionUpdate::ReplayComplete(_) => markers += 1,
+                        v2::SessionUpdate::StateUpdate(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(history.len(), 4);
+            assert_ne!(history[0], history[2]);
+            assert_eq!(history[1].0.as_ref(), "original");
+            assert_eq!(markers, 1);
+            client.resume_session("past", "/tmp", servers).await.unwrap();
+            loop {
+                if let ClientEvent::SessionUpdate {session_id,update} = events.recv().await.unwrap()
+                    && session_id.0.as_ref() == "past" {
+                    assert!(matches!(*update, v2::SessionUpdate::StateUpdate(_)));
+                    break;
+                }
+            }
+            client.close().await.unwrap();
+        }
+        std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+    }).await.expect("native bridge stalled");
+}
+
+#[tokio::test]
+async fn prompt_insertion_is_idempotent_and_close_is_a_wire_boundary() {
+    let sink = Arc::new(MemoryTrafficSink::new());
+    let agent = RecordingAgent::new(BackendAgent::new(MockBackend::new()), sink.clone());
+    let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    let sid = client.new_session("/tmp", Vec::new()).await.unwrap();
+    let req = v2::PromptRequest::new(
+        sid.clone(),
+        vec![v2::ContentBlock::Text(v2::TextContent::new("WAIT_CANCEL"))],
+    )
+    .idempotency_key(v2::IdempotencyKey::new("retry").unwrap());
+    let first = client.send_prompt(req.clone()).await.unwrap();
+    let second = client.send_prompt(req.clone()).await.unwrap();
+    assert_eq!(first.message_id, second.message_id);
+    assert!(
+        client
+            .send_prompt_text(sid.clone(), "overlap")
+            .await
+            .is_err()
+    );
+    client.close_session(sid.clone()).await.unwrap();
+    assert_eq!(
+        terminal_stop(&mut events, &sid).await,
+        Some(v2::StopReason::Cancelled)
+    );
+    assert!(client.send_prompt(req).await.is_err());
+    assert!(client.set_thought_level(sid.clone(), "low").await.is_err());
+    assert!(client.list_sessions(None).await.unwrap().is_empty());
+    assert!(client.session_snapshot(sid.0.as_ref()).is_none());
+    client.close().await.unwrap();
+    let frames: Vec<_> = sink.snapshot().into_iter().map(|r| r.message).collect();
+    let updates: Vec<_> = frames
+        .iter()
+        .filter(|m| m["method"] == "session/update")
+        .map(|m| &m["params"]["update"])
+        .collect();
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "user_message")
+            .count(),
+        1
+    );
+    assert_eq!(updates[1]["messageId"], first.message_id.0.as_ref());
+    assert_eq!(updates[1]["content"][0]["text"], "WAIT_CANCEL");
+    assert_eq!(updates.last().unwrap()["stopReason"], "cancelled");
+    let close = frames
+        .iter()
+        .find(|m| m["method"] == "session/close")
+        .unwrap();
+    let pos = frames
+        .iter()
+        .position(|m| m["id"] == close["id"] && m.get("result").is_some())
+        .unwrap();
+    assert!(
+        !frames[pos..]
+            .iter()
+            .any(|m| m["method"] == "session/update")
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_permission_does_not_wait_for_or_apply_a_late_approval() {
+    struct Deferred(Notify);
+
+    #[async_trait]
+    impl acp_core::PermissionPolicy for Deferred {
+        async fn decide(
+            &self,
+            req: &v2::RequestPermissionRequest,
+        ) -> v2::RequestPermissionResponse {
+            self.0.notified().await;
+            acp_core::select_by_kind(req, &[v2::PermissionOptionKind::AllowOnce])
+        }
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let policy = Arc::new(Deferred(Notify::new()));
+        let (client, mut events) = UniverseClient::connect(
+            BackendAgent::new(MockBackend::new()),
+            ClientOptions::new().with_permission_policy(policy.clone()),
+        )
+        .await
+        .unwrap();
+        let sid = client.new_session("/tmp", Vec::new()).await.unwrap();
+        let req = v2::PromptRequest::new(
+            sid.clone(),
+            vec![v2::ContentBlock::Text(v2::TextContent::new("ping"))],
+        )
+        .idempotency_key(v2::IdempotencyKey::new("cancelled").unwrap());
+        let first = client.send_prompt(req.clone()).await.unwrap();
+        loop {
+            if let ClientEvent::StateChanged { snapshot, .. } = events.recv().await.unwrap()
+                && snapshot.foreground == ForegroundState::RequiresAction
+            {
+                break;
+            }
+        }
+        client.cancel_session(sid.clone()).await.unwrap();
+        loop {
+            if let ClientEvent::StateChanged { snapshot, .. } = events.recv().await.unwrap()
+                && snapshot.is_idle()
+            {
+                assert_eq!(snapshot.stop_reason, Some(v2::StopReason::Cancelled));
+                break;
+            }
+        }
+        policy.0.notify_one();
+        while !matches!(
+            events.recv().await.unwrap(),
+            ClientEvent::PermissionHandled { .. }
+        ) {}
+        let retry = client.send_prompt(req).await.unwrap();
+        assert_eq!(first.message_id, retry.message_id);
+        assert!(client.session_snapshot(&sid.0).unwrap().is_idle());
+        client.close().await.unwrap();
+    })
+    .await
+    .expect("pending permission blocked cancellation");
 }

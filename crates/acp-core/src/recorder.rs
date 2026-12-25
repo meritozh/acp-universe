@@ -4,7 +4,7 @@
 //! and both ACP v1 and ACP v2 connections because it operates directly on
 //! [`TransportFrame`] / [`RawJsonRpcMessage`] over [`Channel::duplex`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::acp::{
     self, Agent, Channel, Client, ConnectTo, RawJsonRpcError, RawJsonRpcId, RawJsonRpcMessage,
@@ -261,7 +261,7 @@ impl<A: ConnectTo<Client>> ConnectTo<Client> for RecordingAgent<A> {
 ///
 /// Implements [`ConnectTo<Client>`], so a trace recorded from any of the four
 /// harnesses can be replayed either as an ACP stdio server (`acp-universe replay`)
-/// or in-process against `UniverseClient` / `UniverseClientV2` for regression tests.
+/// or in-process against `UniverseClient` for regression tests.
 #[derive(Debug, Clone)]
 pub struct ReplayAgent {
     records: Vec<TrafficRecord>,
@@ -294,52 +294,113 @@ impl ReplayAgent {
     }
 }
 
-struct RecordedTurn {
-    method: String,
-    request_id: RawJsonRpcId,
-    /// All agent→client frames that followed the request, in recorded order
-    /// (responses, notifications, and agent→client requests). Keeping the order
-    /// matters for ACP v2, where the `session/prompt` acceptance response is sent
-    /// before the terminal `state_update(idle)` notification.
-    frames: Vec<RawJsonRpcMessage>,
+// Preserve the duplex timeline: a response may arrive after *another*
+// request, including while the client is deciding a permission request.
+enum Step {
+    Request {
+        method: String,
+        recorded: RawJsonRpcId,
+        live: Option<RawJsonRpcId>,
+    },
+    Reply(RawJsonRpcId),
+    Send(RawJsonRpcMessage),
 }
 
-fn build_replay_turns(records: &[TrafficRecord]) -> VecDeque<RecordedTurn> {
-    let mut turns: VecDeque<RecordedTurn> = VecDeque::new();
-    let mut current: Option<RecordedTurn> = None;
+#[derive(Default)]
+struct Replay {
+    steps: VecDeque<Step>,
+    ids: HashMap<RawJsonRpcId, RawJsonRpcId>,
+    awaiting: HashSet<RawJsonRpcId>,
+    replies: HashSet<RawJsonRpcId>,
+}
 
-    for rec in records {
-        let Ok(msg) = serde_json::from_value::<RawJsonRpcMessage>(rec.message.clone()) else {
-            continue;
-        };
-
-        match (rec.dir, msg) {
-            (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Request(req)) => {
-                if let Some(turn) = current.take() {
-                    turns.push_back(turn);
+impl Replay {
+    fn new(records: Vec<TrafficRecord>) -> Self {
+        let steps = records
+            .into_iter()
+            .filter_map(|rec| {
+                let msg = serde_json::from_value(rec.message).ok()?;
+                match (rec.dir, msg) {
+                    (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Request(req)) => {
+                        Some(Step::Request {
+                            method: req.method.to_string(),
+                            recorded: req.id,
+                            live: None,
+                        })
+                    }
+                    (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Response(resp)) => {
+                        Some(Step::Reply(resp.id().clone()))
+                    }
+                    (TrafficDirection::ClientToAgent, RawJsonRpcMessage::Notification(_)) => None,
+                    (TrafficDirection::AgentToClient, msg) => Some(Step::Send(msg)),
                 }
-                current = Some(RecordedTurn {
-                    method: req.method.to_string(),
-                    request_id: req.id.clone(),
-                    frames: Vec::new(),
-                });
-            }
-            (TrafficDirection::AgentToClient, msg) => {
-                if let Some(turn) = current.as_mut() {
-                    turn.frames.push(msg);
-                }
-            }
-            // Client→agent notifications/responses (e.g. `$/cancel_request`,
-            // permission replies) do not start a new turn.
-            _ => {}
+            })
+            .collect();
+        Self {
+            steps,
+            ..Self::default()
         }
     }
 
-    if let Some(turn) = current.take() {
-        turns.push_back(turn);
+    fn receive(&mut self, msg: RawJsonRpcMessage) -> Option<RawJsonRpcMessage> {
+        match msg {
+            RawJsonRpcMessage::Request(req) => {
+                // A request can race a permission reply, but must not consume
+                // a slot beyond another unmatched request. Waiting for that
+                // earlier method could deadlock a sequential replay client.
+                let next = self.steps.iter_mut().find_map(|step| match step {
+                    Step::Request { method, live, .. } if live.is_none() => Some((method, live)),
+                    _ => None,
+                });
+                if let Some((method, live)) = next
+                    && method == req.method.as_ref()
+                {
+                    *live = Some(req.id);
+                } else {
+                    return Some(RawJsonRpcMessage::Response(RawJsonRpcResponse::Error {
+                        id: req.id,
+                        error: Box::new(RawJsonRpcError::new(
+                            -32601,
+                            format!("unexpected request in recording: {}", req.method),
+                        )),
+                    }));
+                }
+            }
+            RawJsonRpcMessage::Response(resp) if self.awaiting.remove(resp.id()) => {
+                self.replies.insert(resp.id().clone());
+            }
+            _ => {}
+        }
+        None
     }
 
-    turns
+    fn next_frame(&mut self) -> Option<RawJsonRpcMessage> {
+        loop {
+            match self.steps.front()? {
+                Step::Request { live: None, .. } => return None,
+                Step::Reply(id) if !self.replies.remove(id) => return None,
+                _ => {}
+            }
+            match self.steps.pop_front()? {
+                Step::Request { recorded, live, .. } => {
+                    self.ids.insert(recorded, live.expect("matched request"));
+                }
+                Step::Reply(_) => {}
+                Step::Send(RawJsonRpcMessage::Response(resp)) => {
+                    if let Some(id) = self.ids.remove(resp.id()) {
+                        return Some(RawJsonRpcMessage::Response(rewrite_response_id(resp, id)));
+                    }
+                    warn!("ignoring unmatched response in ACP recording");
+                }
+                Step::Send(msg) => {
+                    if let RawJsonRpcMessage::Request(req) = &msg {
+                        self.awaiting.insert(req.id.clone());
+                    }
+                    return Some(msg);
+                }
+            }
+        }
+    }
 }
 
 fn rewrite_response_id(resp: RawJsonRpcResponse, new_id: RawJsonRpcId) -> RawJsonRpcResponse {
@@ -355,7 +416,7 @@ impl ConnectTo<Client> for ReplayAgent {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> acp::Result<()> {
         let (client_end, server_side) = Channel::duplex();
         let (mut rx, tx) = server_side.into_parts();
-        let mut turns = build_replay_turns(&self.records);
+        let mut replay = Replay::new(self.records);
         let delay = self.delay;
 
         let replay_loop = async move {
@@ -363,73 +424,18 @@ impl ConnectTo<Client> for ReplayAgent {
                 let TransportFrame::Single(msg) = frame else {
                     continue;
                 };
-                match msg {
-                    RawJsonRpcMessage::Request(req) => {
-                        let method = req.method.as_ref();
-                        let pos = turns.iter().position(|t| t.method == method);
-                        if let Some(idx) = pos
-                            && let Some(turn) = turns.remove(idx)
-                        {
-                            debug!(method, frames = turn.frames.len(), "replaying ACP turn");
-                            for out in turn.frames {
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                match out {
-                                    RawJsonRpcMessage::Response(resp)
-                                        if resp.id() == &turn.request_id =>
-                                    {
-                                        // Rewrite the main response id to the live request id.
-                                        let rewritten = rewrite_response_id(resp, req.id.clone());
-                                        if tx
-                                            .unbounded_send(TransportFrame::Single(
-                                                RawJsonRpcMessage::Response(rewritten),
-                                            ))
-                                            .is_err()
-                                        {
-                                            return;
-                                        }
-                                    }
-                                    RawJsonRpcMessage::Request(_) => {
-                                        // Agent→client request (e.g. permission): deliver it and
-                                        // consume the live client's response before continuing.
-                                        if tx.unbounded_send(TransportFrame::Single(out)).is_err() {
-                                            return;
-                                        }
-                                        while let Some(reply_frame) = rx.next().await {
-                                            if matches!(
-                                                reply_frame,
-                                                TransportFrame::Single(
-                                                    RawJsonRpcMessage::Response(_)
-                                                )
-                                            ) {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    other => {
-                                        if tx.unbounded_send(TransportFrame::Single(other)).is_err()
-                                        {
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            let err = RawJsonRpcError::new(
-                                -32601,
-                                format!("no recorded replay turn remaining for method `{method}`"),
-                            );
-                            let resp = RawJsonRpcResponse::Error {
-                                id: req.id,
-                                error: Box::new(err),
-                            };
-                            let _ = tx.unbounded_send(TransportFrame::Single(
-                                RawJsonRpcMessage::Response(resp),
-                            ));
-                        }
+                if let Some(error) = replay.receive(msg)
+                    && tx.unbounded_send(TransportFrame::Single(error)).is_err()
+                {
+                    return;
+                }
+                while let Some(out) = replay.next_frame() {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
-                    RawJsonRpcMessage::Notification(_) | RawJsonRpcMessage::Response(_) => {}
+                    if tx.unbounded_send(TransportFrame::Single(out)).is_err() {
+                        return;
+                    }
                 }
             }
             drop(tx);
@@ -444,6 +450,52 @@ impl ConnectTo<Client> for ReplayAgent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remaps_overlapping_requests_while_waiting_for_a_permission_reply() {
+        use TrafficDirection::{AgentToClient as Out, ClientToAgent as In};
+        let req = |id, method: &str| json!({"jsonrpc":"2.0","method":method,"id":id,"params":{}});
+        let reply = |id| json!({"jsonrpc":"2.0","result":{},"id":id});
+        let records = [
+            (In, req(10, "session/prompt")),
+            (Out, req(40, "session/request_permission")),
+            (In, req(11, "session/list")),
+            (Out, reply(11)),
+            (In, reply(40)),
+            (Out, reply(10)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (dir, message))| TrafficRecord {
+            seq: i as u64,
+            ts_ms: 0,
+            dir,
+            message,
+        })
+        .collect();
+        let mut replay = Replay::new(records);
+        let skipped = serde_json::from_value(req(109, "session/list")).unwrap();
+        let error = replay.receive(skipped).expect("must reject a skipped step");
+        assert_eq!(serde_json::to_value(error).unwrap()["id"], 109);
+        let mut step = |input, expected| {
+            assert!(
+                replay
+                    .receive(serde_json::from_value(input).unwrap())
+                    .is_none()
+            );
+            assert_eq!(
+                serde_json::to_value(replay.next_frame().unwrap()).unwrap(),
+                expected
+            );
+            assert!(replay.next_frame().is_none());
+        };
+        step(
+            req(110, "session/prompt"),
+            req(40, "session/request_permission"),
+        );
+        step(req(111, "session/list"), reply(111));
+        step(reply(40), reply(110));
+    }
 
     #[test]
     fn roundtrips_jsonl_file_sink() {

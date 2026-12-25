@@ -153,6 +153,9 @@ struct HarnessArgs {
 
 impl HarnessArgs {
     fn validate_harness_flags(&self) -> Result<()> {
+        if self.effort.as_deref() == Some("persistent") && self.harness != HarnessKind::Codex {
+            bail!("`--effort persistent` is only supported with `--harness codex`");
+        }
         if self.ultracode && self.harness != HarnessKind::Claude {
             bail!("`--ultracode` is only supported with `--harness claude`");
         }
@@ -211,8 +214,7 @@ impl HarnessArgs {
         }
         let mut servers: Vec<v2::McpServer> = Vec::new();
         for raw in &self.mcp_configs {
-            let parsed = parse_mcp_servers(raw)
-                .with_context(|| format!("failed parsing --mcp-config `{raw}`"))?;
+            let parsed = parse_mcp_servers(raw).context("failed parsing --mcp-config")?;
             servers.extend(parsed);
         }
         if !servers.is_empty() {
@@ -379,7 +381,7 @@ async fn run_prompt(
 
     let mut stdout = io::stdout();
     let mut observed_active = false;
-    let mut stop_reason = None;
+    let mut terminal = None;
     let mut remaining_bg = 0usize;
 
     while let Some(ev) = events.recv().await {
@@ -397,7 +399,7 @@ async fn run_prompt(
                 }
                 if snapshot.is_idle() && observed_active {
                     remaining_bg = snapshot.active_background_count();
-                    stop_reason = snapshot.stop_reason;
+                    terminal = Some(snapshot.stop_reason);
                     break;
                 }
                 if !snapshot.is_idle() {
@@ -437,11 +439,15 @@ async fn run_prompt(
 
     let _ = client.close_session(session_id).await;
     let _ = client.close().await;
+    let stop_reason = terminal.context("connection lost before terminal idle")?;
     println!();
     eprintln!(
         "stop_reason: {:?}, active_background_tasks: {}",
         stop_reason, remaining_bg
     );
+    if matches!(stop_reason, Some(v2::StopReason::Error(_))) {
+        bail!("ACP prompt execution failed");
+    }
 
     Ok(())
 }

@@ -168,6 +168,95 @@ async fn disconnect_reaps_cli_and_grandchild_on_a_live_runtime() {
 }
 
 #[tokio::test]
+async fn close_reaps_running_session_without_disconnecting() {
+    for codex in [false, true] {
+        let (fixture, agent) = Fixture::new("drop-close", codex);
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let sid = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.send_prompt_text(sid.clone(), "hang").await.unwrap();
+        timeout(3 * SECOND, fixture.wait_file("prompt"))
+            .await
+            .unwrap();
+        let pids = fs::read_to_string(fixture.0.join("pids")).unwrap();
+        assert_eq!(pids.split_whitespace().count(), 2);
+        assert!(pids.split_whitespace().all(alive));
+        assert!(
+            client
+                .send_prompt_text(sid.clone(), "overlap")
+                .await
+                .is_err()
+        );
+
+        timeout(3 * SECOND, client.close_session(sid.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeout(SECOND, await_terminal(&mut events, &sid))
+                .await
+                .unwrap(),
+            Some(v2::StopReason::Cancelled)
+        );
+        assert!(client.send_prompt_text(sid.clone(), "stale").await.is_err());
+        assert!(client.list_sessions(None).await.unwrap().is_empty());
+        timeout(3 * SECOND, async {
+            while pids.split_whitespace().any(alive) {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("close leaked PID(s) {pids}"));
+        client.close_session(sid).await.unwrap();
+        let fresh = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.close_session(fresh).await.unwrap();
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_codex_close_interrupts_a_pending_start_and_only_detaches_its_thread() {
+    let (fixture, agent) = Fixture::new("shared", true);
+    timeout(8 * SECOND, async {
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let first = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        let other = client.new_session(&fixture.0, Vec::new()).await.unwrap();
+        client.set_codex_goal(&first, "test", None).await.unwrap();
+        client
+            .send_prompt_text(first.clone(), "ping")
+            .await
+            .unwrap();
+        fixture.wait_file("starting").await;
+        client.close_session(first.clone()).await.unwrap();
+        assert_eq!(
+            await_terminal(&mut events, &first).await,
+            Some(v2::StopReason::Cancelled)
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("interrupts")).unwrap(),
+            "interrupt\n"
+        );
+        assert!(fixture.0.join("unsubscribed").exists());
+        assert!(client.get_codex_goal(&first).await.is_err());
+        client
+            .send_prompt_text(other.clone(), "still attached")
+            .await
+            .unwrap();
+        assert_eq!(
+            await_terminal(&mut events, &other).await,
+            Some(v2::StopReason::EndTurn)
+        );
+        client.close_session(other).await.unwrap();
+        client.close().await.unwrap();
+    })
+    .await
+    .expect("shared server stalled on close");
+}
+
+#[tokio::test]
 async fn early_cancel_interrupts_once_and_stale_completion_cannot_end_next_turn() {
     for case in ["cancel-reply", "cancel-event"] {
         let (fixture, agent) = Fixture::new(case, true);

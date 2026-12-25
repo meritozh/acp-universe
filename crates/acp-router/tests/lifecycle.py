@@ -26,12 +26,15 @@ if case.startswith("drop-") or case == "inherited":
     child = subprocess.Popen(["/bin/sleep", "30"])
     if case.startswith("drop-"):
         signal.signal(signal.SIGTERM, lambda *_: Path("term").touch())
-    Path("pids").write_text(f"{os.getpid()} {child.pid}")
+    # Publish a complete PID pair to the reader polling for file existence.
+    Path("pids.tmp").write_text(f"{os.getpid()} {child.pid}")
+    Path("pids.tmp").replace("pids")
 
 if case == "before-init":
     sys.exit(1)
 
 count = 0
+threads = 0
 for line in sys.stdin:
     req = json.loads(line)
     method = req.get("method")
@@ -41,9 +44,31 @@ for line in sys.stdin:
             time.sleep(30)
         send(id=req["id"], result={})
     elif method == "thread/start":
+        threads += 1
+        thread_id = "U" if threads == 2 else "T"
         config = req["params"].get("config")
-        send(id=req["id"], result=dict(thread=dict(id="T"), approvalPolicy="on-request",
+        send(id=req["id"], result=dict(thread=dict(id=thread_id), approvalPolicy="on-request",
                                         approvalsReviewer="user", sandbox=dict(type="workspaceWrite")))
+    elif method == "thread/goal/set" and case == "shared":
+        assert req["params"]["threadId"] == "T"
+        if req["params"].get("status") == "paused":
+            assert req["params"]["origin"] == "automatic"
+            Path("paused").touch()
+        send(id=req["id"], result=dict(goal=dict(status=req["params"].get("status", "active"))))
+    elif method == "thread/unsubscribe" and case == "shared":
+        assert req["params"]["threadId"] == "T"
+        assert Path("interrupts").exists() and Path("paused").exists()
+        Path("unsubscribed").touch()
+        send(id=req["id"], result=dict(status="unsubscribed"))
+    elif method == "turn/start" and case == "shared":
+        if req["params"]["threadId"] == "T":
+            Path("starting").touch()
+            time.sleep(0.2)
+            send(id=req["id"], result=dict(turn=dict(id="A")))
+        else:
+            assert req["params"]["threadId"] == "U" and Path("unsubscribed").exists()
+            send(id=req["id"], result=dict(turn=dict(id="B")))
+            send(method="turn/completed", params=dict(threadId="U", turn=dict(id="B", status="completed")))
     elif method == "turn/start" or req.get("type") == "user":
         count += 1
         if case.startswith("cancel-"):

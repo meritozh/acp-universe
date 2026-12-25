@@ -50,8 +50,15 @@ pub fn parse_mcp_servers(input_or_path: &str) -> Result<Vec<McpServer>> {
         input_or_path.to_owned()
     };
 
-    let value: Value = serde_json::from_str(&raw)?;
-    if value.is_array() {
+    let mut value: Value = serde_json::from_str(&raw)?;
+    if let Some(entries) = value.as_array_mut() {
+        // Legacy CLI arrays omitted the stdio discriminator. Normalize only
+        // local configuration; the external ACP wire is strictly v2.
+        for entry in entries {
+            if entry.get("command").is_some() && entry.get("type").is_none() {
+                entry["type"] = json!("stdio");
+            }
+        }
         return Ok(serde_json::from_value(value)?);
     }
 
@@ -410,6 +417,14 @@ impl<A: ConnectTo<Client>> ConnectTo<Client> for McpInjectingAgent<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_stdio_array_is_normalized_to_v2() {
+        let servers =
+            parse_mcp_servers(r#"[{"name":"fs","command":"/bin/echo","args":[],"env":[]}]"#)
+                .unwrap();
+        assert!(matches!(&servers[..], [McpServer::Stdio(s)] if s.name == "fs"));
+    }
 
     #[test]
     fn parses_ide_style_and_converts_for_claude_and_codex() {

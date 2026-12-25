@@ -8,10 +8,9 @@
 use std::path::PathBuf;
 
 use acp_core::acp::{self, AcpAgentConfig, Client, ConnectTo};
-use acp_core::native_v1::V1RemoteBackend;
 use acp_core::{
-    BackendAgent, HarnessConfig, HarnessHealth, HarnessKind, LineObserver, NativeAcpBridge,
-    PermissionMode, probe_harness,
+    HarnessConfig, HarnessHealth, HarnessKind, LineObserver, NativeAcpBridge, PermissionMode,
+    probe_harness,
 };
 use serde::{Deserialize, Serialize};
 
@@ -213,12 +212,10 @@ impl Default for GrokBridge {
 
 impl ConnectTo<Client> for GrokBridge {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        // Grok Build only speaks ACP v1 upstream; present a native ACP v2 front
-        // and translate internally.
-        let config = self.bridge.agent_config().clone();
-        let observer = self.bridge.observer();
-        let backend = V1RemoteBackend::new("xAI Grok Build", config, observer);
-        BackendAgent::new(backend).connect_to(client).await
+        if self.config.base.effort.as_deref() == Some("persistent") {
+            return Err(acp::Error::invalid_params().data("persistent is Codex only"));
+        }
+        self.bridge.connect_to(client).await
     }
 }
 

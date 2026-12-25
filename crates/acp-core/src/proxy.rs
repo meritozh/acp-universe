@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use tracing::trace;
-
-use crate::acp::{self, AcpAgent, AcpAgentConfig, Client, ConnectTo, LineDirection};
+use crate::BackendAgent;
+use crate::acp::{self, AcpAgentConfig, Client, ConnectTo, LineDirection};
 use crate::harness::{HarnessConfig, HarnessKind};
+use crate::native_v1::V1RemoteBackend;
 
 /// Callback invoked for every raw JSON-RPC line passing through a native ACP bridge.
 pub type LineObserver = Arc<dyn Fn(&str, LineDirection) + Send + Sync + 'static>;
@@ -11,10 +11,8 @@ pub type LineObserver = Arc<dyn Fn(&str, LineDirection) + Send + Sync + 'static>
 /// Reusable ACP bridge component for harnesses that natively speak ACP over stdio
 /// (`agy acp`, `grok agent stdio`).
 ///
-/// Implements [`ConnectTo<Client>`], so it can be:
-/// - Connected directly to `Stdio::new()` to expose an ACP stdio server.
-/// - Connected directly to `Client.v1()` in-process for the Rust Client SDK.
-/// - Composed inside a proxy/conductor chain.
+/// Exposes ACP v2 over stdio or in-process. The bridge handles the native v1
+/// connection internally. An explicit line observer sees the upstream traffic.
 #[derive(Clone)]
 pub struct NativeAcpBridge {
     kind: HarnessKind,
@@ -45,12 +43,6 @@ impl NativeAcpBridge {
         &self.agent_config
     }
 
-    /// Clone the optional raw line observer.
-    #[must_use]
-    pub fn observer(&self) -> Option<LineObserver> {
-        self.observer.clone()
-    }
-
     /// Which harness this bridge wraps.
     #[must_use]
     pub const fn kind(&self) -> HarnessKind {
@@ -72,14 +64,7 @@ impl NativeAcpBridge {
 
 impl ConnectTo<Client> for NativeAcpBridge {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        let kind = self.kind;
-        let observer = self.observer.clone();
-        let agent = AcpAgent::new(self.agent_config).with_debug(move |line, dir| {
-            trace!(target: "acp_core::native_bridge", harness = %kind, ?dir, %line);
-            if let Some(obs) = &observer {
-                obs(line, dir);
-            }
-        });
-        ConnectTo::<Client>::connect_to(agent, client).await
+        let backend = V1RemoteBackend::new(self.kind, self.agent_config, self.observer);
+        BackendAgent::new(backend).connect_to(client).await
     }
 }

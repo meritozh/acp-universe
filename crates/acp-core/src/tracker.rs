@@ -142,7 +142,7 @@ impl BackgroundWorkTracker {
         let mut map = self.sessions.lock().expect("background tracker poisoned");
         let entry = map.entry(session_id.to_owned()).or_default();
         let list = entry.background.get_or_insert_with(Vec::new);
-        list.retain(|existing| matches!(existing, v2::BackgroundWork::Other(o) if o.kind != kind));
+        list.retain(|existing| !matches!(existing, v2::BackgroundWork::Other(o) if o.kind == kind));
         if let Some(new_item) = item {
             list.push(new_item);
         }
@@ -166,6 +166,14 @@ impl BackgroundWorkTracker {
             .lock()
             .ok()
             .and_then(|map| map.get(session_id).cloned())
+    }
+
+    /// Forget the last snapshot once a session has closed.
+    pub fn remove_session(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .expect("background tracker poisoned")
+            .remove(session_id);
     }
 
     /// Snapshot all tracked sessions.
@@ -212,6 +220,10 @@ mod tests {
         assert!(snap.has_background_work());
         assert_eq!(snap.stop_reason, Some(v2::StopReason::EndTurn));
 
+        assert_eq!(
+            tracker.upsert_other_background("s1", "_vendor/job", None),
+            vec![bg_tool.clone()]
+        );
         // Background task completes
         let remaining = tracker.complete_background("s1", &bg_tool);
         assert!(remaining.is_empty());

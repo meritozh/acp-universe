@@ -14,7 +14,7 @@ pub mod content;
 pub mod error;
 pub mod harness;
 pub mod mcp;
-pub mod native_v1;
+mod native_v1;
 pub mod permission;
 pub mod process;
 pub mod proxy;

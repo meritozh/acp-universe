@@ -5,7 +5,7 @@ Pure-Rust multi-crate Workspace implementing the **Agent Client Protocol (ACP v2
 All external surfaces (the stdio server and the router SDK) speak ACP v2 only. Version differences are contained inside the harness adapters:
 
 - **Codex / Claude Code** are translated natively to v2 from their private stream protocols.
-- **Google Antigravity / xAI Grok Build** ship native ACP servers that currently negotiate **v1 only** (verified against `grok 2.0.25`). `acp-core::native_v1::V1RemoteBackend` drives the v1 subprocess and translates both directions to v2, so callers still see a uniform v2 API.
+- **Google Antigravity / xAI Grok Build** ship native ACP servers that currently negotiate **v1 only** (verified against `grok 2.0.25`). The private adapter inside `NativeAcpBridge` drives the v1 subprocess and translates both directions to v2, so callers still see a uniform v2 API.
 
 | Crate | Harness | Strategy |
 | :--- | :--- | :--- |
@@ -69,7 +69,8 @@ cargo run -p acp-cli -- run \
 > ACP v2 prompt acceptance is non-blocking: `session/prompt` returns a `messageId`, and
 > foreground progress/completion arrive as `state_update` notifications. The CLI waits
 > for the terminal `idle` state and reports the `stopReason` plus any still-running
-> background tasks.
+> background tasks at that point. A terminal `error` or disconnect before completion
+> gives `run` a nonzero exit status. Closing the session stops its remaining work.
 
 ### 6. Use as a Rust Client SDK (`acp-router`)
 ```rust
@@ -91,15 +92,29 @@ let result = one_shot_prompt(
 println!("{} (bg tasks: {})", result.text, result.background_work.len());
 ```
 
-For streaming, use `UniverseClient::connect(agent, options)` which returns
-`(UniverseClient, mpsc::UnboundedReceiver<ClientEvent>)`; drive the turn with
-`new_session` → `send_prompt_text` and consume `ClientEvent::StateChanged` /
-`ClientEvent::SessionUpdate` until an `idle` snapshot.
+For streaming, `UniverseClient::connect(agent, options)` returns the client and an
+event receiver. Use `new_session_with_response` for initial configuration options,
+or `new_session` for the ID alone. After `send_prompt_text`, wait for a non-idle
+state followed by `idle`. The first idle snapshot belongs to session setup.
+`one_shot_prompt` keeps every tool update in wire order, including status and output.
+
+- Use `send_prompt` with a v2 `PromptRequest` to set an `idempotencyKey`. A retry
+  returns the original `messageId` without a second execution or event stream.
+  A different prompt while busy is rejected. The adapter keeps keys for the active
+  session only. Do not retry automatically after close or a lost connection.
+- `resume_session` attaches without replay. Use `resume_session_with_request` with
+  `replayFrom: {"type":"start"}` for history on native bridges supporting upstream
+  `session/load`. History precedes `replay_complete`, the current state and the
+  resume reply. Unsupported cursors and replay on Codex or Claude return `-32602`.
+- `close_session` cancels active work and detaches that session. A shared Codex
+  server keeps other threads connected. To keep receiving background work, keep
+  the session open and continue reading events.
 
 ### 7. Embedding in a host with its own permission UI
 
-Verified by `cargo test --workspace` and by a host (Kyanbasu) driving `ClaudeAgent` and
-`CodexAgent` in-process:
+The SDK and stdio server require ACP v2. The CLI has no `--protocol` switch.
+Hosts using the previous v1 API, including Kyanbasu, require a separate migration.
+The workspace tests exercise the following behavior with mock subprocesses.
 
 - Claude: unless `PermissionMode::AutoApprove`, the CLI runs with
   `--permission-prompts host --permission-prompt-tool stdio`, so tool permission requests
@@ -123,4 +138,7 @@ Verified by `cargo test --workspace` and by a host (Kyanbasu) driving `ClaudeAge
 - Standard permission options include `allow_always`; a host that wants once-only
   decisions must refuse it.
 - For v1-only upstream harnesses (Grok/Antigravity), the internal adapter synthesises the v2
-  foreground state machine; background-work lists are empty because v1 has no equivalent.
+  foreground state machine. Background-work lists are empty because v1 has no equivalent.
+  `login` and `logout` are available together when supported by the upstream.
+  Login-only upstream methods appear in `capabilities._meta["acpUniverse/upstreamAuthMethods"]`
+  for discovery. Authenticate those agents through their own CLI.
