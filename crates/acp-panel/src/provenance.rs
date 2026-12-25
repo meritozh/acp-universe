@@ -12,7 +12,9 @@ pub struct McpTool<'a> {
     pub tool: &'a str,
 }
 
-/// Extract provenance from adapter metadata. The host still decides which tools to trust.
+/// Extract provenance from adapter metadata. Only trust this for in-process
+/// `acp-universe` adapters—arbitrary custom ACP peers can spoof `_meta`. The host
+/// still decides which servers/tools to trust.
 pub fn mcp_tool(t: &ToolCallUpdate) -> Option<McpTool<'_>> {
     let meta = t.meta.value()?.get("acpUniverse")?;
     let mcp = &meta["mcpServer"];

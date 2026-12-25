@@ -17,11 +17,21 @@ export function createAcpPanel(bridge: AcpPanelBridge, options: AcpPanelOptions 
     }
   }
 
+  let cachedAgents: readonly { id: string; label: string }[] | undefined;
+  let cachedItems: { title: string; value: string }[] = [];
+
   return {
     state, draft, ready, canSend,
     busyLabel: () => ready() ? "" : state().status.replaceAll("_", " "),
     agentLabel: () => state().agents.find(a => a.id === state().agent)?.label ?? state().agent,
-    agentItems: () => state().agents.map(a => ({ title: a.label, value: a.id })),
+    agentItems: () => {
+      const agents = state().agents;
+      if (agents !== cachedAgents) {
+        cachedAgents = agents;
+        cachedItems = agents.map(a => ({ title: a.label, value: a.id }));
+      }
+      return cachedItems;
+    },
     stopVisible: () => !ready() || !canEdit(),
     stopDisabled: () => canEdit() && state().status === "stopping",
     send() {

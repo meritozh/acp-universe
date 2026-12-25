@@ -34,7 +34,7 @@ export interface AcpPanelOptions {
   onError?: (error: unknown) => void;
 }
 
-export interface AcpPanelController extends AcpPanelBridge {
+export interface AcpPanelController extends Omit<AcpPanelBridge, "send"> {
   draft: Signal<string>;
   ready(): boolean;
   canSend(): boolean;

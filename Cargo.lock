@@ -85,7 +85,6 @@ dependencies = [
  "acp-claude",
  "acp-codex",
  "acp-core",
- "agent-client-protocol",
  "serde",
  "serde_json",
  "tokio",

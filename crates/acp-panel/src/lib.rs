@@ -233,7 +233,8 @@ impl<H: PanelHost> Handle<H> {
                 }
             }
         });
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = worker {
             let _ = worker.thread.join();
         }
     }

@@ -36,4 +36,3 @@ acp-claude = { path = "crates/acp-claude" }
 acp-antigravity = { path = "crates/acp-antigravity" }
 acp-grok = { path = "crates/acp-grok" }
 acp-router = { path = "crates/acp-router" }
-acp-panel = { path = "crates/acp-panel" }

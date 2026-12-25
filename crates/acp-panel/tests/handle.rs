@@ -1,5 +1,6 @@
 //! This binary is both the client test and its stdio ACP peer. No live CLI required.
 use acp_claude::ClaudeAgent;
+use acp_core::acp::{AcpAgent, AcpAgentConfig, DynConnectTo};
 use acp_core::schema::{
     EnvVariable, Implementation, McpServer, McpServerStdio, RequestPermissionRequest,
 };
@@ -8,7 +9,6 @@ use acp_panel::{
     AgentInfo, AgentSpec, Handle, Item, McpSource, PanelHost, PanelState, PermissionState, Status,
     mcp_tool,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, DynConnectTo};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::{
