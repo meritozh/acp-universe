@@ -1765,3 +1765,127 @@ async fn cancelling_a_permission_does_not_wait_for_or_apply_a_late_approval() {
     .await
     .expect("pending permission blocked cancellation");
 }
+
+#[tokio::test]
+async fn legacy_mode_is_session_scoped_and_survives_prompts_and_config_updates() {
+    fn check(options: &[v2::SessionConfigOption], id: &str, value: &str) {
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].config_id.0.as_ref(), "other");
+        let mode = &options[1];
+        assert_eq!(mode.category, Some(v2::SessionConfigOptionCategory::Mode));
+        assert_eq!(mode.config_id.0.as_ref(), id);
+        let v2::SessionConfigKind::Select(select) = &mode.kind else {
+            panic!("missing selector")
+        };
+        assert_eq!(select.current_value.0.as_ref(), value);
+        let v2::SessionConfigSelectOptions::Ungrouped(items) = &select.options else {
+            panic!("missing choices")
+        };
+        assert_eq!(items[1].description.as_deref(), Some("Confirm changes"));
+    }
+    let bin = write_executable_script(
+        "legacy-modes",
+        r#"#!/usr/bin/env python3
+import json, sys
+choices = [dict(id="plan",name="Plan"),dict(id="ask",name="Ask",description="Confirm changes")]
+modes = dict(availableModes=choices, currentModeId="plan")
+other = dict(id="other",name="Other",type="boolean",currentValue=False)
+native = dict(id="native-mode", name="Native mode", category="mode", type="select",
+              currentValue="ask", options=[dict(value=x["id"], name=x["name"],description=x.get("description")) for x in choices])
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    p, m = r["params"], r["method"]
+    if m == "initialize":
+        result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True))
+    elif m == "session/new":
+        result = dict(sessionId="fresh", modes=modes, configOptions=[other])
+    elif m == "session/load":
+        options = [other,native] if p["sessionId"] == "modern" else [other]
+        result = dict(modes=modes, configOptions=options)
+    elif m == "session/set_mode":
+        assert p["sessionId"] in ("fresh","old") and p["modeId"] == "ask"
+        result = {}
+    elif m == "session/set_config_option":
+        if p["sessionId"] == "modern":
+            assert p["configId"] == "native-mode" and p["value"] == "ask"
+            result = dict(configOptions=[other,native])
+        else:
+            assert p["configId"] == "other"
+            result = dict(configOptions=[other])
+    elif m == "session/prompt":
+        for update in [dict(sessionUpdate="config_option_update", configOptions=[other]),
+                       dict(sessionUpdate="current_mode_update", currentModeId="plan")]:
+            send(method="session/update", params=dict(sessionId=p["sessionId"],update=update))
+        result = dict(stopReason="end_turn")
+    else: raise AssertionError(m)
+    send(id=r["id"],result=result)
+"#,
+    );
+    let bridge = acp_core::NativeAcpBridge::custom("legacy", acp::AcpAgentConfig::new(&bin));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (client, mut events) = UniverseClient::connect(bridge, ClientOptions::new())
+            .await
+            .unwrap();
+        let fresh = client
+            .new_session_with_response("/tmp", vec![])
+            .await
+            .unwrap();
+        check(&fresh.config_options, "mode", "plan");
+        let restored = client.resume_session("old", "/tmp", vec![]).await.unwrap();
+        check(&restored.config_options, "mode", "plan");
+        let modern = client
+            .resume_session("modern", "/tmp", vec![])
+            .await
+            .unwrap();
+        check(&modern.config_options, "native-mode", "ask");
+        let result = client
+            .set_config_option("modern", "native-mode", "ask")
+            .await
+            .unwrap();
+        check(&result.config_options, "native-mode", "ask");
+        for sid in [fresh.session_id, v2::SessionId::new("old")] {
+            assert!(
+                client
+                    .set_config_option(sid.clone(), "mode", true)
+                    .await
+                    .is_err()
+            );
+            let set = client
+                .set_config_option(sid.clone(), "mode", "ask")
+                .await
+                .unwrap();
+            check(&set.config_options, "mode", "ask");
+            let set = client
+                .set_config_option(sid.clone(), "other", false)
+                .await
+                .unwrap();
+            check(&set.config_options, "mode", "ask");
+            client
+                .send_prompt_text(sid.clone(), "switch")
+                .await
+                .unwrap();
+            let mut expected = ["ask", "plan"].into_iter();
+            while let Some(event) = events.recv().await {
+                if let ClientEvent::SessionUpdate { session_id, update } = event
+                    && session_id == sid
+                    && let v2::SessionUpdate::ConfigOptionUpdate(cfg) = *update
+                {
+                    let current = expected.next().unwrap();
+                    check(&cfg.config_options, "mode", current);
+                    if current == "plan" {
+                        break;
+                    }
+                }
+            }
+            assert!(expected.next().is_none());
+            let set = client.set_config_option(sid, "other", true).await.unwrap();
+            check(&set.config_options, "mode", "plan");
+        }
+        client.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}

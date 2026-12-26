@@ -26,7 +26,77 @@ use crate::{HarnessKind, NativeAcpBridge};
 
 type V1Handle = V1Connection<Agent>;
 
+/// v1 agents may expose a mode selector separately from the config list.
+/// Keep it across full config replacements, but prefer a native Mode category.
+#[derive(Default)]
+struct SessionConfig {
+    native: Vec<v2::SessionConfigOption>,
+    legacy: Option<v1::SessionModeState>,
+}
+
+impl SessionConfig {
+    fn new(
+        options: Option<Vec<v1::SessionConfigOption>>,
+        modes: Option<v1::SessionModeState>,
+    ) -> acp::Result<Self> {
+        Ok(Self {
+            native: convert_config_options(options.as_deref().unwrap_or_default())?,
+            legacy: modes,
+        })
+    }
+
+    fn is_mode(option: &v2::SessionConfigOption) -> bool {
+        option.category == Some(v2::SessionConfigOptionCategory::Mode)
+    }
+
+    fn legacy_mode(&self) -> Option<&v1::SessionModeState> {
+        self.legacy
+            .as_ref()
+            .filter(|_| !self.native.iter().any(Self::is_mode))
+    }
+
+    fn set_mode(&mut self, mode: &str) {
+        if let Some(legacy) = &mut self.legacy {
+            legacy.current_mode_id = v1::SessionModeId::new(mode.to_owned());
+        }
+        if let Some(option) = self.native.iter_mut().find(|opt| Self::is_mode(opt))
+            && let v2::SessionConfigKind::Select(select) = &mut option.kind
+        {
+            select.current_value = v2::SessionConfigValueId::new(mode.to_owned());
+        }
+    }
+
+    fn options(&self) -> Vec<v2::SessionConfigOption> {
+        let mut options = self.native.clone();
+        let Some(modes) = self.legacy_mode() else {
+            return options;
+        };
+        // A legacy agent may also send an uncategorized option with this id.
+        options.retain(|opt| opt.config_id.0.as_ref() != "mode");
+        let choices = modes
+            .available_modes
+            .iter()
+            .map(|mode| {
+                v2::SessionConfigSelectOption::new(mode.id.0.to_string(), mode.name.clone())
+                    .description(mode.description.clone())
+                    .meta(mode.meta.clone())
+            })
+            .collect();
+        let select = v2::SessionConfigSelect::new(
+            modes.current_mode_id.0.to_string(),
+            v2::SessionConfigSelectOptions::Ungrouped(choices),
+        );
+        options.push(
+            v2::SessionConfigOption::new("mode", "Mode", v2::SessionConfigKind::Select(select))
+                .category(v2::SessionConfigOptionCategory::Mode)
+                .meta(modes.meta.clone()),
+        );
+        options
+    }
+}
+
 struct ActiveSession {
+    config: SessionConfig,
     ctx: SessionContext,
     // session/load always streams history, even for a no-replay v2 resume.
     replay: Option<bool>,
@@ -38,6 +108,7 @@ struct ActiveSession {
 impl ActiveSession {
     fn new(ctx: SessionContext, prefix: String, replay: Option<bool>) -> Self {
         Self {
+            config: SessionConfig::default(),
             ctx,
             prefix,
             replay,
@@ -454,17 +525,12 @@ impl AgentBackend for V1RemoteBackend {
             .meta(req.meta);
         let resp = up.request(request).await?;
         let sid = resp.session_id.0.to_string();
-        let options = resp
-            .config_options
-            .as_deref()
-            .map(convert_config_options)
-            .transpose()?;
-        self.registry.lock().unwrap().insert(
-            sid.clone(),
-            ActiveSession::new(cx, format!("new-{}", self.next_seq()), None),
-        );
+        let mut active = ActiveSession::new(cx, format!("new-{}", self.next_seq()), None);
+        active.config = SessionConfig::new(resp.config_options, resp.modes)?;
+        let options = active.config.options();
+        self.registry.lock().unwrap().insert(sid.clone(), active);
         Ok(v2::NewSessionResponse::new(v2::SessionId::new(sid))
-            .config_options(options.unwrap_or_default())
+            .config_options(options)
             .meta(resp.meta))
     }
 
@@ -487,36 +553,40 @@ impl AgentBackend for V1RemoteBackend {
             ActiveSession::new(cx, "history".into(), Some(replay)),
         );
         let result = async {
-            let (options, meta) = if !replay && caps.session_capabilities.resume.is_some() {
+            let (options, modes, meta) = if !replay && caps.session_capabilities.resume.is_some() {
                 let request = v1::ResumeSessionRequest::new(id, req.cwd.0)
                     .mcp_servers(mcp)
                     .meta(req.meta);
                 let resp = up.request(request).await?;
-                (resp.config_options, resp.meta)
+                (resp.config_options, resp.modes, resp.meta)
             } else if caps.load_session {
                 let request = v1::LoadSessionRequest::new(id, req.cwd.0)
                     .mcp_servers(mcp)
                     .meta(req.meta);
                 let resp = up.request(request).await?;
-                (resp.config_options, resp.meta)
+                (resp.config_options, resp.modes, resp.meta)
             } else {
                 return Err(acp::Error::invalid_params().data("upstream cannot resume sessions"));
             };
-            let options = options.as_deref().map(convert_config_options).transpose()?;
+            let config = SessionConfig::new(options, modes)?;
+            let mut registry = self.registry.lock().unwrap();
+            let active = registry
+                .get_mut(&sid)
+                .ok_or_else(acp::Error::invalid_request)?;
+            active.replay = None;
+            active.config = config;
             Ok(v2::ResumeSessionResponse::new()
-                .config_options(options.unwrap_or_default())
+                .config_options(active.config.options())
                 .meta(meta))
         }
         .await;
-        let mut registry = self.registry.lock().unwrap();
-        if result.is_ok() {
-            if let Some(active) = registry.get_mut(&sid) {
-                active.replay = None;
+        if result.is_err() {
+            let mut registry = self.registry.lock().unwrap();
+            if let Some(old) = previous {
+                registry.insert(sid, old);
+            } else {
+                registry.remove(&sid);
             }
-        } else if let Some(old) = previous {
-            registry.insert(sid, old);
-        } else {
-            registry.remove(&sid);
         }
         result
     }
@@ -557,7 +627,10 @@ impl AgentBackend for V1RemoteBackend {
             let session = sessions
                 .get_mut(&sid)
                 .ok_or_else(|| v2::Error::session_not_found(req.session_id))?;
-            *session = ActiveSession::new(cx, format!("turn-{}", self.next_seq()), None);
+            session.ctx = cx;
+            session.prefix = format!("turn-{}", self.next_seq());
+            session.ordinal = 0;
+            session.last_role = "";
         }
         let request = v1::PromptRequest::new(v1::SessionId::new(sid), blocks).meta(req.meta);
         let resp = up.request(request).await?;
@@ -605,6 +678,31 @@ impl AgentBackend for V1RemoteBackend {
         let up = self.upstream()?;
         let sid = req.session_id.0.to_string();
         let config_id = req.config_id.0.to_string();
+        if config_id == "mode"
+            && self
+                .registry
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .is_some_and(|active| active.config.legacy_mode().is_some())
+        {
+            let v2::SessionConfigOptionValue::Id { value } = req.value else {
+                return Err(acp::Error::invalid_params().data("mode requires an id"));
+            };
+            let resp = up
+                .request(
+                    v1::SetSessionModeRequest::new(sid.clone(), value.0.to_string()).meta(req.meta),
+                )
+                .await?;
+            let mut registry = self.registry.lock().unwrap();
+            let session = registry
+                .get_mut(&sid)
+                .ok_or_else(acp::Error::invalid_request)?;
+            session.config.set_mode(&value.0);
+            return Ok(
+                v2::SetSessionConfigOptionResponse::new(session.config.options()).meta(resp.meta),
+            );
+        }
         let value = match req.value {
             _ if config_id == "ultracode" => {
                 return Err(acp::Error::invalid_params().data("ultracode is Claude only"));
@@ -623,14 +721,18 @@ impl AgentBackend for V1RemoteBackend {
             _ => return Err(acp::Error::invalid_params().data("unsupported config value")),
         };
         let v1_req = v1::SetSessionConfigOptionRequest::new(
-            v1::SessionId::new(sid),
+            v1::SessionId::new(sid.clone()),
             v1::SessionConfigId::new(config_id),
             value,
         )
         .meta(req.meta);
         let v1_resp = up.request(v1_req).await?;
-        let options = convert_config_options(&v1_resp.config_options)?;
-        Ok(v2::SetSessionConfigOptionResponse::new(options).meta(v1_resp.meta))
+        let mut registry = self.registry.lock().unwrap();
+        let session = registry
+            .get_mut(&sid)
+            .ok_or_else(acp::Error::invalid_request)?;
+        session.config.native = convert_config_options(&v1_resp.config_options)?;
+        Ok(v2::SetSessionConfigOptionResponse::new(session.config.options()).meta(v1_resp.meta))
     }
 
     async fn ext_request(
@@ -786,8 +888,16 @@ fn convert_update(
             )))
         }
         v1::SessionUpdate::ConfigOptionUpdate(cfg) => {
-            let opts = convert_config_options(&cfg.config_options)?;
-            v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(opts))
+            active.config.native = convert_config_options(&cfg.config_options)?;
+            v2::SessionUpdate::ConfigOptionUpdate(
+                v2::ConfigOptionUpdate::new(active.config.options()).meta(cfg.meta.clone()),
+            )
+        }
+        v1::SessionUpdate::CurrentModeUpdate(mode) => {
+            active.config.set_mode(&mode.current_mode_id.0);
+            v2::SessionUpdate::ConfigOptionUpdate(
+                v2::ConfigOptionUpdate::new(active.config.options()).meta(mode.meta.clone()),
+            )
         }
         other => convert_json(other)?,
     })
