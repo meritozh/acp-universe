@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -65,21 +69,14 @@ pub fn resolve_binary(bin: &Path) -> Option<PathBuf> {
 
 /// Probe `<binary> --version` with a short timeout and return the first non-empty line.
 pub async fn probe_version(bin: &Path) -> Option<String> {
-    probe_command(Command::new(bin)).await
+    probe_version_with(bin, &HarnessConfig::default()).await
 }
 
-async fn probe_command(mut cmd: Command) -> Option<String> {
-    cmd.kill_on_drop(true);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+async fn probe_version_with(bin: &Path, config: &HarnessConfig) -> Option<String> {
+    let output = SpawnOptions::from(config)
+        .output(bin, &["--version".into()], Duration::from_secs(5))
         .await
-        .ok()?
         .ok()?;
-
     let text = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -98,7 +95,7 @@ pub async fn probe_harness(kind: HarnessKind, config: &HarnessConfig) -> Harness
     let resolved = resolve_binary(&target);
     let (available, version, note) = match &resolved {
         Some(path) => {
-            let ver = probe_command(SpawnOptions::from(config).command(path)).await;
+            let ver = probe_version_with(path, config).await;
             (true, ver, None)
         }
         None => (
@@ -166,7 +163,7 @@ impl<'a> From<&'a HarnessConfig> for SpawnOptions<'a> {
 
 impl SpawnOptions<'_> {
     /// Build the launch command before appending harness-specific arguments.
-    pub fn command(self, binary: &Path) -> Command {
+    fn command(self, binary: &Path) -> Command {
         let mut cmd = if let Some((wrapper, args)) = self.command_wrapper.split_first() {
             let mut cmd = Command::new(wrapper);
             cmd.args(args).arg(binary);
@@ -183,15 +180,43 @@ impl SpawnOptions<'_> {
         cmd.envs(self.env);
         cmd
     }
+
+    /// Run a finite CLI probe with closed stdin and a bounded, redacted stderr tail.
+    /// The timeout covers the command and its stdout, including inherited pipes.
+    pub async fn output(self, binary: &Path, args: &[String], limit: Duration) -> Result<Output> {
+        let (process, stdin, mut stdout) = ManagedProcess::spawn(binary, args, self, None)?;
+        drop(stdin);
+        let mut bytes = Vec::new();
+        let read = async {
+            stdout.read_to_end(&mut bytes).await?;
+            process
+                .completion
+                .clone()
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        };
+        let status = timeout(limit, read).await;
+        process.shutdown().await;
+        let status = status.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "CLI probe timed out")
+        })??;
+        Ok(Output {
+            status,
+            stdout: bytes,
+            stderr: process.stderr_snapshot().into_bytes(),
+        })
+    }
 }
 
-/// Owns the stop signal. The supervisor holds its only receiver until the
-/// process group is terminated, the child reaped and stderr drained.
+/// All waiters join the same supervisor, including concurrent EOF and shutdown.
+type Completion = Shared<BoxFuture<'static, std::result::Result<ExitStatus, Arc<std::io::Error>>>>;
+
 pub(crate) struct ManagedProcess {
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     private_stderr: AtomicBool,
     closed: Arc<AtomicBool>,
-    stop: watch::Sender<()>,
+    stop: Arc<Notify>,
+    completion: Completion,
 }
 
 impl ManagedProcess {
@@ -224,10 +249,11 @@ impl ManagedProcess {
         );
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_BYTES)));
         let tail = stderr_tail.clone();
-        let (stop, mut stopping) = watch::channel(());
+        let stop = Arc::new(Notify::new());
+        let stopping = stop.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let terminal = closed.clone();
-        tokio::spawn(async move {
+        let supervisor = tokio::spawn(async move {
             // Fixed-size reads also bound an unterminated stderr line.
             let capture = async {
                 let mut buf = [0; MAX_STDERR_BYTES];
@@ -239,10 +265,9 @@ impl ManagedProcess {
                 }
             };
             tokio::pin!(capture);
-            let mut drained = false;
             let supervise = async {
                 tokio::select! {
-                    _ = stopping.changed() => {}
+                    _ = stopping.notified() => {}
                     _ = child.wait() => {}
                 }
                 terminal.store(true, Ordering::Release);
@@ -251,21 +276,26 @@ impl ManagedProcess {
                     #[cfg(unix)]
                     group,
                 )
-                .await;
+                .await
             };
             tokio::pin!(supervise);
             tokio::select! {
-                _ = &mut supervise => {}
-                _ = &mut capture => {
-                    drained = true;
-                    supervise.await;
+                status = &mut supervise => {
+                    // A process outside our group may still hold a copy of stderr.
+                    let _ = timeout(Duration::from_millis(100), capture).await;
+                    status
                 }
-            }
-            if !drained {
-                // A process outside our group may still hold a copy of stderr.
-                let _ = timeout(Duration::from_millis(100), capture).await;
+                _ = &mut capture => supervise.await,
             }
         });
+        let completion = async move {
+            supervisor
+                .await
+                .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+                .map_err(Arc::new)
+        }
+        .boxed()
+        .shared();
         let private = !opts.env.is_empty()
             || args
                 .iter()
@@ -277,6 +307,7 @@ impl ManagedProcess {
                 private_stderr: AtomicBool::new(private),
                 closed,
                 stop,
+                completion,
             },
             stdin,
             stdout,
@@ -299,19 +330,24 @@ impl ManagedProcess {
 
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.stop.send(());
-        self.stop.closed().await;
+        self.stop.notify_one();
+        if let Err(error) = self.completion.clone().await {
+            warn!(%error, "subprocess supervisor failed");
+        }
     }
 }
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
         // Fallback for cancelled connection futures, which cannot await shutdown.
-        let _ = self.stop.send(());
+        self.stop.notify_one();
     }
 }
 
-async fn terminate(child: &mut Child, #[cfg(unix)] group: ProcessGroup) {
+async fn terminate(
+    child: &mut Child,
+    #[cfg(unix)] group: ProcessGroup,
+) -> std::io::Result<ExitStatus> {
     #[cfg(unix)]
     {
         if group.signal(libc::SIGTERM) {
@@ -327,7 +363,7 @@ async fn terminate(child: &mut Child, #[cfg(unix)] group: ProcessGroup) {
     }
     #[cfg(not(unix))]
     let _ = child.start_kill();
-    let _ = child.wait().await;
+    child.wait().await
 }
 
 /// A managed line-delimited JSON subprocess (NDJSON over stdio).
@@ -394,6 +430,7 @@ impl JsonLinesProcess {
         });
 
         let stop = process.stop.clone();
+        let completion = process.completion.clone();
         let terminal = process.closed.clone();
         io.spawn(async move {
             let mut lines = BufReader::new(child_stdout).lines();
@@ -407,14 +444,14 @@ impl JsonLinesProcess {
             tokio::pin!(read_stdout);
             tokio::select! {
                 _ = &mut read_stdout => {}
-                _ = stop.closed() => {
+                _ = completion.clone() => {
                     let _ = timeout(Duration::from_millis(100), read_stdout).await;
                 }
             }
             terminal.store(true, Ordering::Release);
-            let _ = stop.send(());
+            stop.notify_one();
             // Dispatchers see EOF only once the complete diagnostic is available.
-            stop.closed().await;
+            let _ = completion.await;
         });
 
         Ok((

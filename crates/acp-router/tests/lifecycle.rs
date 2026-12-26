@@ -64,6 +64,42 @@ fn alive(pid: &str) -> bool {
 }
 
 #[tokio::test]
+async fn finite_probe_reaps_wrappers_and_bounds_stderr() {
+    let (fixture, _) = Fixture::new("probe", true);
+    let config = HarnessConfig::new()
+        .with_command_wrapper(["/bin/sh", "-c", r#"exec "$@""#, "wrapper"])
+        .with_cwd(&fixture.0);
+    let options = acp_core::SpawnOptions::from(&config);
+    let output = options
+        .output(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "printf '%08000dend' 0 >&2; exit 3".into()],
+            SECOND,
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stderr.len(), 4096);
+    assert!(output.stderr.ends_with(b"end"));
+    let error = options
+        .output(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                r#"trap '' TERM; /bin/sleep 30 & echo $$ $! > pids; wait"#.into(),
+            ],
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, acp_core::CoreError::Io(err) if err.kind() == std::io::ErrorKind::TimedOut)
+    );
+    let pids = fs::read_to_string(fixture.0.join("pids")).unwrap();
+    assert!(!pids.split_whitespace().any(alive), "probe left {pids}");
+}
+
+#[tokio::test]
 async fn launch_options_and_awaited_connection_close() {
     assert!(std::env::var_os("HOME").is_some());
     for kind in HarnessKind::ALL {

@@ -2,7 +2,6 @@
 //! inventory. Verify the tool registration inputs, including the startup model catalog.
 use super::*;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 use tempfile::NamedTempFile;
 use tokio::time::timeout;
@@ -70,18 +69,19 @@ pub(super) async fn configure(
     base: &HarnessConfig,
     args: &mut Vec<String>,
 ) -> Result<NamedTempFile, CoreError> {
-    let mut cmd = acp_core::SpawnOptions::from(base).command(binary);
-    let output = timeout(
-        Duration::from_secs(30),
-        cmd.args(["debug", "models"])
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| mismatch("model catalog timed out"))??;
+    let output = acp_core::SpawnOptions::from(base)
+        .output(
+            binary,
+            &["debug".into(), "models".into()],
+            Duration::from_secs(30),
+        )
+        .await?;
     if !output.status.success() {
-        return Err(mismatch("cannot read model catalog"));
+        let tail = String::from_utf8_lossy(&output.stderr);
+        return Err(mismatch(&format!(
+            "cannot read model catalog: {}",
+            tail.trim()
+        )));
     }
     let mut catalog: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| mismatch("invalid model catalog"))?;
