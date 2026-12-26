@@ -353,6 +353,9 @@ pub trait AgentBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Release connection-owned resources before connect_to returns, including on error.
+    async fn shutdown(&self) {}
+
     fn auth_methods(&self) -> Vec<v2::AuthMethod> {
         Vec::new()
     }
@@ -665,7 +668,7 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
         let this_ext = self.clone();
         let this_cancel = self.clone();
 
-        Agent
+        let result = Agent
             .v2()
             .name(name)
             .on_receive_request(
@@ -911,6 +914,8 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                 acp::on_receive_notification!(),
             )
             .connect_to(client)
-            .await
+            .await;
+        self.backend.shutdown().await;
+        result
     }
 }

@@ -167,7 +167,7 @@ impl AppServerHandle {
         let violation = violated.clone();
 
         let (process, mut stdout_rx) =
-            JsonLinesProcess::spawn(&binary, &args, config.base.cwd.as_deref(), &config.base.env)
+            JsonLinesProcess::spawn_with_options(&binary, &args, (&config.base).into())
                 .map_err(acp::Error::from)?;
 
         let process = Arc::new(process);
@@ -310,23 +310,21 @@ impl AppServerHandle {
             }
 
             // Subprocess exited: fail any in-flight requests and turns cleanly.
-            let err_msg = if violation.load(Ordering::Acquire) {
-                strict::FOREIGN
+            let error = if violation.load(Ordering::Acquire) {
+                disp_process.shutdown().await;
+                acp::Error::internal_error().data(strict::FOREIGN)
             } else {
-                "codex app-server disconnected"
+                disp_process
+                    .disconnect_error("codex app-server disconnected")
+                    .await
             };
             for (_, pending) in disp_pending.lock().await.drain() {
                 if let PendingRequest::Reply(tx, _) = pending {
-                    let _ = tx.send(Err(acp::Error::internal_error().data(err_msg)));
+                    let _ = tx.send(Err(error.clone()));
                 }
             }
             for (_, turn) in disp_turns.lock().await.drain() {
-                let _ = turn
-                    .completion_tx
-                    .send(Err(acp::Error::internal_error().data(err_msg)));
-            }
-            if violation.load(Ordering::Acquire) {
-                disp_process.shutdown().await;
+                let _ = turn.completion_tx.send(Err(error.clone()));
             }
         });
 
@@ -343,7 +341,7 @@ impl AppServerHandle {
         });
 
         // Perform Codex app-server `initialize` + `initialized` handshake.
-        handle
+        let init = handle
             .request(
                 "initialize",
                 json!({
@@ -357,10 +355,19 @@ impl AppServerHandle {
                     }
                 }),
             )
-            .await?;
+            .await
+            .and_then(|_| handle.notify("initialized", json!({})));
+        if let Err(error) = init {
+            handle.process.shutdown().await;
+            if handle.process.stderr_snapshot().trim().is_empty() {
+                return Err(error);
+            }
+            return Err(handle
+                .process
+                .disconnect_error("codex app-server initialization failed")
+                .await);
+        }
         debug!("codex app-server initialized");
-
-        handle.notify("initialized", json!({}))?;
         Ok(handle)
     }
 
@@ -460,9 +467,12 @@ impl AppServerHandle {
             "method": method,
             "params": params,
         });
-        if let Err(err) = self.process.send_json(&payload) {
+        if self.process.send_json(&payload).is_err() {
             self.pending_requests.lock().await.remove(&id);
-            return Err(err.into());
+            return Err(self
+                .process
+                .disconnect_error("codex app-server disconnected")
+                .await);
         }
 
         Ok(id)
@@ -977,6 +987,10 @@ impl CodexBackend {
 
 #[async_trait]
 impl AgentBackend for CodexBackend {
+    async fn shutdown(&self) {
+        self.shutdown().await;
+    }
+
     fn info(&self) -> Implementation {
         Implementation::new("acp-codex", env!("CARGO_PKG_VERSION"))
             .title("ACP Universe Codex Adapter".to_owned())
@@ -1447,20 +1461,9 @@ impl Default for CodexAgent {
 
 impl ConnectTo<Client> for CodexAgent {
     async fn connect_to(self, client: impl ConnectTo<acp::Agent>) -> acp::Result<()> {
-        // Each connection owns its backend, even when the agent is cloned.
-        struct Disconnect(Arc<CodexBackend>);
-        impl Drop for Disconnect {
-            fn drop(&mut self) {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    let backend = self.0.clone();
-                    runtime.spawn(async move { backend.shutdown().await });
-                }
-            }
-        }
-
-        let backend = Arc::new(CodexBackend::new(self.config));
-        let _guard = Disconnect(backend.clone());
-        BackendAgent::from_arc(backend).connect_to(client).await
+        BackendAgent::new(CodexBackend::new(self.config))
+            .connect_to(client)
+            .await
     }
 }
 

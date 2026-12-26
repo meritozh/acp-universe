@@ -122,9 +122,15 @@ impl ClaudeSessionHandle {
             config.forward_subagent_text,
         );
 
-        let (process, mut stdout_rx) =
-            JsonLinesProcess::spawn(&binary, &args, Some(&cwd), &config.base.env)
-                .map_err(acp::Error::from)?;
+        let (process, mut stdout_rx) = JsonLinesProcess::spawn_with_options(
+            &binary,
+            &args,
+            acp_core::SpawnOptions {
+                cwd: config.base.cwd.as_deref().or(Some(&cwd)),
+                ..(&config.base).into()
+            },
+        )
+        .map_err(acp::Error::from)?;
         let process = Arc::new(process);
         let active_turn: Arc<Mutex<Option<ActiveTurnState>>> = Arc::new(Mutex::new(None));
         let subagent_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -212,9 +218,9 @@ impl ClaudeSessionHandle {
             if let Some(mut turn) = disp_turn.lock().await.take()
                 && let Some(tx) = turn.completion_tx.take()
             {
-                let _ = tx.send(Err(
-                    acp::Error::internal_error().data("claude process disconnected")
-                ));
+                let _ = tx.send(Err(disp_process
+                    .disconnect_error("claude process disconnected")
+                    .await));
             }
         });
 
@@ -519,6 +525,10 @@ impl ClaudeBackend {
 
 #[async_trait]
 impl AgentBackend for ClaudeBackend {
+    async fn shutdown(&self) {
+        self.shutdown_all().await;
+    }
+
     fn info(&self) -> Implementation {
         Implementation::new("acp-claude", env!("CARGO_PKG_VERSION"))
             .title("ACP Universe Claude Code Adapter".to_owned())
@@ -624,9 +634,12 @@ impl AgentBackend for ClaudeBackend {
         }
 
         let user_msg = build_user_message(&req.prompt);
-        if let Err(err) = session.process.send_json(&user_msg) {
+        if session.process.send_json(&user_msg).is_err() {
             *session.active_turn.lock().await = None;
-            return Err(err.into());
+            return Err(session
+                .process
+                .disconnect_error("claude process disconnected")
+                .await);
         }
 
         completion_rx.await.map_err(|_| {
@@ -831,19 +844,8 @@ impl ConnectTo<Client> for ClaudeAgent {
         if self.config.base.effort.as_deref() == Some("persistent") {
             return Err(acp::Error::invalid_params().data("persistent is Codex only"));
         }
-        // Each connection owns its backend, even when the agent is cloned.
-        struct Disconnect(Arc<ClaudeBackend>);
-        impl Drop for Disconnect {
-            fn drop(&mut self) {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    let backend = self.0.clone();
-                    runtime.spawn(async move { backend.shutdown_all().await });
-                }
-            }
-        }
-
-        let backend = Arc::new(ClaudeBackend::new(self.config));
-        let _guard = Disconnect(backend.clone());
-        BackendAgent::from_arc(backend).connect_to(client).await
+        BackendAgent::new(ClaudeBackend::new(self.config))
+            .connect_to(client)
+            .await
     }
 }

@@ -150,6 +150,12 @@ pub struct HarnessConfig {
     pub add_dirs: Vec<PathBuf>,
     /// Additional raw CLI arguments forwarded to the underlying executable.
     pub extra_args: Vec<String>,
+    /// Prefix argv before the executable and its arguments, without a shell.
+    #[serde(default)]
+    pub command_wrapper: Vec<String>,
+    /// Remove inherited environment variables before applying `env`.
+    #[serde(default)]
+    pub clear_env: bool,
     /// Extra environment variables for the child process.
     pub env: BTreeMap<String, String>,
     /// Enable sandbox where supported by the underlying CLI.
@@ -201,6 +207,21 @@ impl HarnessConfig {
     #[must_use]
     pub fn with_arg(mut self, arg: impl Into<String>) -> Self {
         self.extra_args.push(arg.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_command_wrapper(
+        mut self,
+        argv: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.command_wrapper = argv.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_clear_env(mut self, clear: bool) -> Self {
+        self.clear_env = clear;
         self
     }
 

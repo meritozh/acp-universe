@@ -34,7 +34,7 @@ pub use permission::{
     interpret_permission_response, select_by_kind, standard_permission_options,
     tool_subject_update,
 };
-pub use process::{JsonLinesProcess, probe_harness, probe_version, resolve_binary};
+pub use process::{JsonLinesProcess, SpawnOptions, probe_harness, probe_version, resolve_binary};
 pub use proxy::{LineObserver, NativeAcpBridge};
 pub use recorder::{
     JsonlFileSink, MemoryTrafficSink, RecordingAgent, ReplayAgent, TrafficDirection, TrafficRecord,

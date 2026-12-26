@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::NamedTempFile;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 const FEATURES: &[&str] = &[
@@ -71,14 +70,10 @@ pub(super) async fn configure(
     base: &HarnessConfig,
     args: &mut Vec<String>,
 ) -> Result<NamedTempFile, CoreError> {
-    let mut cmd = Command::new(binary);
-    if let Some(cwd) = &base.cwd {
-        cmd.current_dir(cwd);
-    }
+    let mut cmd = acp_core::SpawnOptions::from(base).command(binary);
     let output = timeout(
         Duration::from_secs(30),
         cmd.args(["debug", "models"])
-            .envs(&base.env)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),

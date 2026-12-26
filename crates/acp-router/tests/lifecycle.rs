@@ -9,7 +9,7 @@ use std::time::Duration;
 use acp_core::acp::{self, DynConnectTo, schema::ProtocolVersion};
 use acp_core::acp_v2::{ConnectionTo, Responder};
 use acp_core::schema as v2;
-use acp_core::{HarnessConfig, parse_mcp_servers};
+use acp_core::{HarnessConfig, HarnessKind, parse_mcp_servers};
 use acp_router::{ClaudeAgent, ClientEvent, ClientOptions, CodexAgent, UniverseClient};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -61,6 +61,101 @@ fn alive(pid: &str) -> bool {
         .unwrap()
         .status
         .success()
+}
+
+#[tokio::test]
+async fn launch_options_and_awaited_connection_close() {
+    assert!(std::env::var_os("HOME").is_some());
+    for kind in [HarnessKind::Claude, HarnessKind::Codex] {
+        let (fixture, _) = Fixture::new("launch", kind == HarnessKind::Codex);
+        let config = HarnessConfig::new()
+            .with_binary(fixture.0.join("cli"))
+            .with_cwd(&fixture.0)
+            .with_clear_env(true)
+            .with_env("PATH", std::env::var("PATH").unwrap())
+            .with_env("CASE", "drop-launch")
+            .with_command_wrapper([
+                "/bin/sh", "-ec",
+                r#"test -z "$HOME" && test "$CASE" = drop-launch && test "$1" -ef "./cli" || exit 42
+                   printf '%s\n' "$0" "$2" > wrapped
+                   exec "$@""#, "prefix with spaces",
+            ]);
+        let agent = acp_router::UniverseAgent::from_config(kind, config);
+        timeout(5 * SECOND, async {
+            let (client, _) = UniverseClient::connect(agent, ClientOptions::new())
+                .await
+                .unwrap();
+            client.new_session("/tmp", vec![]).await.unwrap();
+            fixture.wait_file("pids").await;
+            let wrapped = fs::read_to_string(fixture.0.join("wrapped")).unwrap();
+            assert_eq!(wrapped.lines().next(), Some("prefix with spaces"));
+            assert_eq!(
+                wrapped.lines().nth(1),
+                Some(match kind {
+                    HarnessKind::Claude => "-p",
+                    HarnessKind::Codex => "app-server",
+                    _ => unreachable!(),
+                })
+            );
+            let pids = fs::read_to_string(fixture.0.join("pids")).unwrap();
+            assert!(pids.split_whitespace().all(alive));
+            client.close().await.unwrap();
+            assert!(fixture.0.join("term").exists());
+            assert!(!pids.split_whitespace().any(alive), "{kind} left {pids}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_and_turn_exit_include_bounded_stderr() {
+    for kind in [HarnessKind::Claude, HarnessKind::Codex] {
+        let (fixture, _) = Fixture::new("diagnostics", kind == HarnessKind::Codex);
+        for startup in [false, true] {
+            let bin = fixture.0.join("cli");
+            fs::write(
+                &bin,
+                format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+if not {startup}:
+    for line in sys.stdin:
+        req = json.loads(line)
+        method = req.get("method")
+        if method == "turn/start" or req.get("type") == "user": break
+        if method == "initialize": result = {{}}
+        elif method == "thread/start":
+            result = dict(thread=dict(id="T"), approvalPolicy="on-request",
+                          approvalsReviewer="user", sandbox=dict(type="workspaceWrite"))
+        else: continue
+        print(json.dumps(dict(id=req["id"], result=result)), flush=True)
+sys.stderr.write("discarded" + "x"*10000 + "final diagnostic")
+sys.exit(2)
+"#,
+                    startup = if startup { "True" } else { "False" }
+                ),
+            )
+            .unwrap();
+            let agent =
+                acp_router::UniverseAgent::from_config(kind, HarnessConfig::new().with_binary(bin));
+            let result = UniverseClient::connect(agent, ClientOptions::new()).await;
+            let detail = if startup && kind != HarnessKind::Claude {
+                format!("{:?}", result.err().expect("initialize should fail"))
+            } else {
+                let (client, mut events) = result.unwrap();
+                let sid = client.new_session("/tmp", vec![]).await.unwrap();
+                client.send_prompt_text(sid.clone(), "hi").await.unwrap();
+                let stop = timeout(3 * SECOND, await_terminal(&mut events, &sid))
+                    .await
+                    .unwrap();
+                client.close().await.unwrap();
+                format!("{stop:?}")
+            };
+            assert!(detail.contains("final diagnostic"), "{kind} {detail}");
+            assert!(!detail.contains("discarded"));
+        }
+    }
 }
 
 /// Send a prompt and wait for the terminal idle stop reason. Returns `None` if

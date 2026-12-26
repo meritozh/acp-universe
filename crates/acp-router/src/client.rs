@@ -159,7 +159,10 @@ impl UniverseClient {
         let init_tx_inner = Arc::clone(&init_tx);
 
         let driver_handle = tokio::spawn(async move {
-            let run_result = Client
+            // connect_with may drop an opaque transport as soon as its foreground
+            // returns. Drive both endpoints to completion so close joins the agent.
+            let (client_end, agent_end) = acp::Channel::duplex();
+            let client = Client
                 .v2()
                 .name(client_name.clone())
                 .on_receive_notification(
@@ -202,7 +205,7 @@ impl UniverseClient {
                     },
                     acp::on_receive_request!(),
                 )
-                .connect_with(agent, |cx: ConnectionTo<Agent>| async move {
+                .connect_with(client_end, |cx: ConnectionTo<Agent>| async move {
                     let init_req = v2::InitializeRequest::new(
                         ProtocolVersion::V2,
                         v2::Implementation::new(client_name, client_version),
@@ -253,7 +256,14 @@ impl UniverseClient {
                         }
                     }
 
-                    while let Some(cmd) = cmd_rx.recv().await {
+                    loop {
+                        let cmd = tokio::select! {
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(cmd) => cmd,
+                                None => break,
+                            },
+                            _ = cx.incoming_closed() => break,
+                        };
                         match cmd {
                             ClientCommand::Login { req, reply } => {
                                 let cx_clone = cx.clone();
@@ -340,8 +350,9 @@ impl UniverseClient {
                     }
 
                     Ok(())
-                })
-                .await;
+                });
+            let (client_result, agent_result) = tokio::join!(client, agent.connect_to(agent_end));
+            let run_result = agent_result.and(client_result);
 
             if let Err(err) = &run_result {
                 warn!(%err, "ACP v2 client connection ended with error");
@@ -354,9 +365,19 @@ impl UniverseClient {
             run_result
         });
 
-        let init = init_rx.await.map_err(|_| {
-            acp::Error::internal_error().data("ACP v2 client failed during initialize")
-        })??;
+        let init = match init_rx.await {
+            Ok(Ok(init)) => init,
+            failed => {
+                drop(cmd_tx);
+                let result = driver_handle.await;
+                if let Ok(Err(error)) = result {
+                    return Err(error);
+                }
+                return Err(failed.ok().and_then(Result::err).unwrap_or_else(|| {
+                    acp::Error::internal_error().data("ACP v2 client failed during initialize")
+                }));
+            }
+        };
 
         Ok((
             Self {
