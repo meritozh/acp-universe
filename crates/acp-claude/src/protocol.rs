@@ -525,10 +525,146 @@ pub fn claude_result_stop_reason(event: &Value, was_cancelled: bool) -> StopReas
     }
 }
 
+/// Claude reports cumulative counters within a message. Deltas often contain
+/// only output_tokens. The result may aggregate many model calls in one turn.
+#[derive(Default)]
+pub(crate) struct ClaudeUsage {
+    model: Option<String>,
+    tokens: [Option<u64>; 4],
+}
+
+impl ClaudeUsage {
+    fn apply(&mut self, usage: &Value) -> Option<u64> {
+        let mut changed = false;
+        for (slot, key) in self.tokens.iter_mut().zip([
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        ]) {
+            if let Some(n) = usage[key].as_u64() {
+                *slot = Some(n);
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        self.tokens
+            .iter()
+            .flatten()
+            .copied()
+            .try_fold(0u64, u64::checked_add)
+    }
+
+    pub(crate) fn update(&mut self, event: &Value) -> Option<v2::UsageUpdate> {
+        if !event["parent_tool_use_id"].is_null() {
+            return None;
+        }
+        let inner = if event["type"] == "stream_event" {
+            &event["event"]
+        } else {
+            event
+        };
+        let kind = inner["type"].as_str()?;
+        let body = match kind {
+            "message_start" | "assistant" => &inner["message"],
+            "message_delta" | "result" => inner,
+            _ => return None,
+        };
+        if kind == "message_start" {
+            *self = Self::default();
+        }
+        if let Some(model) = body["model"].as_str() {
+            self.model = Some(model.to_owned());
+        }
+
+        let usage = &body["usage"];
+        let window = &body["context_window"];
+        let used = if let Some(current) = window.get("current_usage") {
+            Self::default().apply(current)
+        } else if kind == "result"
+            && (self.tokens.iter().any(Option::is_some)
+                || body["num_turns"].as_u64().is_some_and(|n| n > 1))
+        {
+            None
+        } else {
+            self.apply(usage)
+        };
+        let size = window["context_window_size"]
+            .as_u64()
+            .or_else(|| window.as_u64())
+            .or_else(|| body["contextWindow"].as_u64())
+            .or_else(|| usage["context_window"].as_u64())
+            .or_else(|| self.model_window(&body["modelUsage"]))
+            .filter(|n| *n > 0);
+        let cost = body["total_cost_usd"].as_f64().filter(|n| *n >= 0.0);
+        let totals = kind == "result" && usage.as_object().is_some_and(|map| !map.is_empty());
+        if used.is_none() && size.is_none() && cost.is_none() && !totals {
+            return None;
+        }
+        let mut update = v2::UsageUpdate::new();
+        if let Some(used) = used {
+            update = update.used(used);
+        }
+        if let Some(size) = size {
+            update = update.size(size);
+        }
+        if let Some(cost) = cost {
+            update = update.cost(v2::Cost::new(cost, "USD"));
+        }
+        if totals {
+            update = update.meta(Meta::from_iter([("anthropic/usage".into(), usage.clone())]));
+        }
+        Some(update)
+    }
+
+    fn model_window(&self, models: &Value) -> Option<u64> {
+        let models = models.as_object()?;
+        let model = if models.len() == 1 {
+            models.values().next()?
+        } else {
+            models.get(self.model.as_ref()?)?
+        };
+        model["contextWindow"].as_u64()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn usage_merges_partial_counts_and_resets_for_the_next_message() {
+        let mut state = ClaudeUsage::default();
+        let start = json!({"type":"message_start","message":{"model":"a","usage":{
+            "input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":5,"output_tokens":1}}});
+        assert_eq!(state.update(&start).unwrap().used.value(), Some(&18));
+        for n in [4, 8] {
+            let delta = json!({"type":"message_delta","usage":{"output_tokens":n}});
+            assert_eq!(state.update(&delta).unwrap().used.value(), Some(&(17 + n)));
+        }
+        let result = state
+            .update(&json!({"type":"result","usage":{"input_tokens":999},
+            "modelUsage":{"a":{"contextWindow":500},"b":{"contextWindow":700}}}))
+            .unwrap();
+        assert!(result.used.is_undefined());
+        assert_eq!(result.size.value(), Some(&500));
+        let next = json!({"type":"message_start","message":{"usage":{"input_tokens":3}}});
+        assert_eq!(state.update(&next).unwrap().used.value(), Some(&3));
+        assert!(
+            state
+                .update(&json!({"type":"message_delta","usage":{}}))
+                .is_none()
+        );
+        let result = ClaudeUsage::default()
+            .update(&json!({"type":"result","usage":{
+            "input_tokens":9,"output_tokens":4},"total_cost_usd":0.75}))
+            .unwrap();
+        assert_eq!(result.used.value(), Some(&13));
+        assert_eq!(result.cost.value().unwrap().amount, 0.75);
+    }
 
     #[test]
     fn builds_stream_json_cli_args() {

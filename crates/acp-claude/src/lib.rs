@@ -79,6 +79,7 @@ impl From<HarnessConfig> for ClaudeConfig {
 }
 
 struct ActiveTurnState {
+    usage: protocol::ClaudeUsage,
     cx: SessionContext,
     completion_tx: Option<oneshot::Sender<acp::Result<StopReason>>>,
     streamed_any_text: bool,
@@ -161,6 +162,17 @@ impl ClaudeSessionHandle {
                 }
 
                 let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    event_type,
+                    "stream_event" | "assistant" | "result" | "message_start" | "message_delta"
+                ) && let Some(turn) = disp_turn.lock().await.as_mut()
+                    && let Some(usage) = turn.usage.update(&event)
+                {
+                    let _ = turn.cx.send_update(
+                        &SessionId::new(disp_session_id.clone()),
+                        v2::SessionUpdate::UsageUpdate(usage),
+                    );
+                }
                 match event_type {
                     "system" => {
                         let subtype = event.get("subtype").and_then(Value::as_str);
@@ -624,6 +636,7 @@ impl AgentBackend for ClaudeBackend {
                 return Err(acp::Error::invalid_params().data("Claude session is busy"));
             }
             *active = Some(ActiveTurnState {
+                usage: protocol::ClaudeUsage::default(),
                 cx,
                 completion_tx: Some(completion_tx),
                 streamed_any_text: false,

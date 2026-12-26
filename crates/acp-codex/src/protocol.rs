@@ -282,10 +282,58 @@ pub fn codex_plan_to_acp(params: &Value) -> Option<Vec<PlanEntry>> {
     Some(entries)
 }
 
+/// The last model call measures context occupancy. The thread total counts
+/// repeated input across calls and can be much larger than the context window.
+pub(crate) fn token_usage(usage: &Value) -> Option<v2::UsageUpdate> {
+    let last = usage.get("last").unwrap_or(usage);
+    let used = last["totalTokens"].as_u64().or_else(|| {
+        last["inputTokens"]
+            .as_u64()?
+            .checked_add(last["outputTokens"].as_u64()?)
+    });
+    let size = usage["modelContextWindow"].as_u64().filter(|n| *n > 0);
+    if used.is_none() && size.is_none() && usage["total"]["totalTokens"].as_u64().is_none() {
+        return None;
+    }
+    let mut update = v2::UsageUpdate::new().meta(v2::Meta::from_iter([(
+        "codex/tokenUsage".into(),
+        usage.clone(),
+    )]));
+    if let Some(used) = used {
+        update = update.used(used);
+    }
+    if let Some(size) = size {
+        update = update.size(size);
+    }
+    Some(update)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn usage_separates_context_size_and_cumulative_totals() {
+        let usage = json!({"last":{"totalTokens":75},"total":{"totalTokens":9999},"modelContextWindow":200});
+        let update = token_usage(&usage).unwrap();
+        assert_eq!(update.used.value(), Some(&75));
+        assert_eq!(update.size.value(), Some(&200));
+        assert_eq!(update.meta.value().unwrap()["codex/tokenUsage"], usage);
+        let partial =
+            token_usage(&json!({"inputTokens":8,"outputTokens":3,"cachedInputTokens":6})).unwrap();
+        assert_eq!(partial.used.value(), Some(&11));
+        assert!(partial.size.is_undefined());
+        assert!(
+            token_usage(&json!({"total":{"totalTokens":42}}))
+                .unwrap()
+                .used
+                .is_undefined()
+        );
+        assert!(
+            token_usage(&json!({"last":{"totalTokens":-1},"modelContextWindow":null})).is_none()
+        );
+    }
 
     #[test]
     fn converts_text_blocks_to_codex_user_inputs() {

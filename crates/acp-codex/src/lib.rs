@@ -539,6 +539,16 @@ async fn handle_server_notification(
     }
 
     match method {
+        "thread/tokenUsage/updated" => {
+            if let Some(usage) = protocol::token_usage(&params["tokenUsage"])
+                && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
+            {
+                let _ = cx.send_update(
+                    &SessionId::new(thread_id),
+                    SessionUpdate::UsageUpdate(usage),
+                );
+            }
+        }
         "turn/started" => {
             // In GPT-6.3 Astra Persistent Mode, Codex autonomously wakes up from Resting
             // and starts new turns without an explicit client `session/prompt`.
@@ -650,7 +660,21 @@ async fn handle_server_notification(
                 }
                 turns.remove(thread_id)
             };
+            let emit_turn_usage = |cx: &SessionContext| {
+                let turn = &params["turn"];
+                if let Some(usage) = turn
+                    .get("tokenUsage")
+                    .or_else(|| turn.get("usage"))
+                    .and_then(protocol::token_usage)
+                {
+                    let _ = cx.send_update(
+                        &SessionId::new(thread_id),
+                        SessionUpdate::UsageUpdate(usage),
+                    );
+                }
+            };
             if let Some(turn) = completed {
+                emit_turn_usage(&turn.cx);
                 let _ = turn.completion_tx.send(outcome);
             } else if let Some(session) = sessions.lock().await.get_mut(thread_id)
                 && session.autonomous_turn.is_some()
@@ -659,6 +683,7 @@ async fn handle_server_notification(
             {
                 session.autonomous_turn = None;
                 let cx = &session.cx;
+                emit_turn_usage(cx);
                 // Autonomous Persistent Mode turn finished -> return to Resting (`Idle` + live goal).
                 let v2_stop = match status {
                     "interrupted" => Some(v2::StopReason::Cancelled),

@@ -887,6 +887,9 @@ fn convert_update(
                 v2::PlanItems::new(v2::PlanId::new("default"), entries),
             )))
         }
+        v1::SessionUpdate::UsageUpdate(usage) => {
+            v2::SessionUpdate::UsageUpdate(convert_json(usage)?)
+        }
         v1::SessionUpdate::ConfigOptionUpdate(cfg) => {
             active.config.native = convert_config_options(&cfg.config_options)?;
             v2::SessionUpdate::ConfigOptionUpdate(

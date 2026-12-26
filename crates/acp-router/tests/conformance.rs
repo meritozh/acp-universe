@@ -1889,3 +1889,98 @@ for line in sys.stdin:
     .unwrap();
     std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn usage_updates_reach_v2_before_the_terminal_state() {
+    use acp_core::HarnessKind;
+    let bin = write_executable_script(
+        "usage",
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "initialize":
+        result = dict(protocolVersion=1, agentCapabilities={})
+    elif m == "session/new":
+        result = dict(sessionId="T")
+    elif m == "session/prompt":
+        send(method="session/update", params=dict(sessionId="T", update=dict(
+            sessionUpdate="usage_update", used=20, size=100,
+            cost=dict(amount=0.5, currency="USD"), _meta={"vendor/test":True})))
+        result = dict(stopReason="end_turn")
+    elif m == "thread/start":
+        result = dict(thread=dict(id="T"), approvalPolicy="on-request",
+                      approvalsReviewer="user", sandbox=dict(type="workspaceWrite"))
+    elif m == "turn/start":
+        send(id=req["id"], result=dict(turn=dict(id="A")))
+        send(method="thread/tokenUsage/updated", params=dict(threadId="T", turnId="A",
+             tokenUsage=dict(last=dict(totalTokens=20),total=dict(totalTokens=130),modelContextWindow=100)))
+        send(method="turn/completed", params=dict(threadId="T",
+             turn=dict(id="A",status="completed",usage=dict(inputTokens=18,outputTokens=5))))
+        continue
+    elif req.get("type") == "user":
+        send(type="stream_event",event=dict(type="message_start",message=dict(model="m",
+             usage=dict(input_tokens=5,cache_creation_input_tokens=3,cache_read_input_tokens=12))))
+        send(type="stream_event",event=dict(type="message_delta",usage=dict(output_tokens=3)))
+        send(type="result",subtype="success",is_error=False,total_cost_usd=0.5,
+             usage=dict(input_tokens=120),modelUsage={"m":dict(contextWindow=100)})
+        continue
+    else: continue
+    send(id=req["id"],result=result)
+"#,
+    );
+    for kind in HarnessKind::ALL {
+        let agent =
+            acp_router::UniverseAgent::from_config(kind, HarnessConfig::new().with_binary(&bin));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+                .await
+                .unwrap();
+            let sid = client.new_session("/tmp", vec![]).await.unwrap();
+            client.send_prompt_text(sid.clone(), "count").await.unwrap();
+            let mut usage = Vec::new();
+            while let Some(event) = events.recv().await {
+                let ClientEvent::SessionUpdate { session_id, update } = event else {
+                    continue;
+                };
+                assert_eq!(sid, session_id);
+                match *update {
+                    v2::SessionUpdate::UsageUpdate(update) => usage.push(update),
+                    v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle))
+                        if idle.stop_reason.is_some() =>
+                    {
+                        assert_eq!(idle.stop_reason, Some(v2::StopReason::EndTurn));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let used: Vec<_> = usage
+                .iter()
+                .filter_map(|u| u.used.value().copied())
+                .collect();
+            assert_eq!(
+                used,
+                if kind.is_native_acp() {
+                    vec![20]
+                } else {
+                    vec![20, 23]
+                }
+            );
+            assert_eq!(usage.iter().find_map(|u| u.size.value()), Some(&100));
+            if kind != HarnessKind::Codex {
+                assert_eq!(usage.last().unwrap().cost.value().unwrap().amount, 0.5);
+            }
+            if kind.is_native_acp() {
+                assert_eq!(usage[0].meta.value().unwrap()["vendor/test"], true);
+            }
+            client.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
