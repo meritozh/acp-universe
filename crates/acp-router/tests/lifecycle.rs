@@ -357,6 +357,33 @@ async fn disconnect_reaps_cli_and_grandchild_on_a_live_runtime() {
 }
 
 #[tokio::test]
+async fn claude_resume_reaps_the_replaced_session_process() {
+    let (fixture, agent) = Fixture::new("drop-resume", false);
+    timeout(5 * SECOND, async {
+        let (client, _) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let sid = client.new_session(&fixture.0, vec![]).await.unwrap();
+        fixture.wait_file("pids").await;
+        let file = fixture.0.join("pids");
+        let first = fs::read_to_string(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        client
+            .resume_session(sid, &fixture.0, vec![])
+            .await
+            .unwrap();
+        assert!(!first.split_whitespace().any(alive), "resume left {first}");
+        fixture.wait_file("pids").await;
+        let second = fs::read_to_string(file).unwrap();
+        assert!(second.split_whitespace().all(alive));
+        client.close().await.unwrap();
+        assert!(!second.split_whitespace().any(alive), "close left {second}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn close_reaps_running_session_without_disconnecting() {
     for codex in [false, true] {
         let (fixture, agent) = Fixture::new("drop-close", codex);

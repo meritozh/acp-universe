@@ -615,7 +615,10 @@ impl AgentBackend for ClaudeBackend {
         )?;
         let effort = handle.effort.lock().await.clone();
         let ultracode = handle.ultracode.load(Ordering::Relaxed);
-        self.sessions.lock().await.insert(id, handle);
+        let previous = self.sessions.lock().await.insert(id, handle);
+        if let Some(previous) = previous {
+            previous.process.shutdown().await;
+        }
         Ok(ResumeSessionResponse::new().config_options(claude_config_options(&effort, ultracode)))
     }
 
