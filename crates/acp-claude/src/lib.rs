@@ -123,11 +123,13 @@ impl ClaudeSessionHandle {
             config.forward_subagent_text,
         );
 
+        let cwd = std::path::absolute(config.base.cwd.as_ref().unwrap_or(&cwd))
+            .map_err(CoreError::from)?;
         let (process, mut stdout_rx) = JsonLinesProcess::spawn_with_options(
             &binary,
             &args,
             acp_core::SpawnOptions {
-                cwd: config.base.cwd.as_deref().or(Some(&cwd)),
+                cwd: Some(&cwd),
                 ..(&config.base).into()
             },
         )
@@ -197,9 +199,10 @@ impl ClaudeSessionHandle {
                         let proc_ref = Arc::clone(&disp_process);
                         let turn_ref = Arc::clone(&disp_turn);
                         let sid = disp_session_id.clone();
+                        let cwd = cwd.clone();
                         while permissions.try_join_next().is_some() {}
                         permissions.spawn(async move {
-                            handle_control_request(&sid, &event, &proc_ref, &turn_ref).await;
+                            handle_control_request(&sid, &event, &proc_ref, &turn_ref, &cwd).await;
                         });
                     }
                     "result" => {
@@ -425,6 +428,7 @@ async fn handle_control_request(
     event: &Value,
     process: &Arc<JsonLinesProcess>,
     active_turn: &Arc<Mutex<Option<ActiveTurnState>>>,
+    cwd: &std::path::Path,
 ) {
     let Some(request_id) = event.get("request_id").and_then(Value::as_str) else {
         return;
@@ -476,6 +480,10 @@ async fn handle_control_request(
             .name(tool_name.to_owned())
             .kind(infer_tool_kind(tool_name))
             .raw_input(tool_input.clone());
+        let locations = protocol::tool_locations(&tool_input, cwd);
+        if !locations.is_empty() {
+            tc = tc.locations(locations);
+        }
         if let Some(meta) = meta {
             tc = tc.meta(meta);
         }

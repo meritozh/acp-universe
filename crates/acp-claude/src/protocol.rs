@@ -34,6 +34,59 @@ pub fn infer_tool_kind(name: &str) -> ToolKind {
     }
 }
 
+/// Resolve only structured path fields against the CLI directory. Preserve
+/// parent components and symlinks for the host's filesystem policy to evaluate.
+pub(crate) fn tool_locations(input: &Value, cwd: &std::path::Path) -> Vec<v2::ToolCallLocation> {
+    fn collect(value: &Value, paths: &mut Vec<std::path::PathBuf>, cwd: &std::path::Path) {
+        match value {
+            Value::String(path) if !path.trim().is_empty() && !path.contains('\0') => {
+                paths.push(cwd.join(path));
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, paths, cwd);
+                }
+            }
+            Value::Object(fields) => {
+                for key in [
+                    "file_path",
+                    "path",
+                    "notebook_path",
+                    "target_file",
+                    "old_path",
+                    "new_path",
+                    "source_path",
+                    "destination_path",
+                    "directory",
+                    "file_paths",
+                    "paths",
+                    "target_files",
+                    "files",
+                    "directories",
+                    "edits",
+                    "changes",
+                    "targets",
+                ] {
+                    if let Some(field) = fields.get(key) {
+                        collect(field, paths, cwd);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut paths = Vec::new();
+    if input.is_object() {
+        collect(input, &mut paths, cwd);
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| path.is_absolute() && seen.insert(path.clone()))
+        .map(v2::ToolCallLocation::new)
+        .collect()
+}
+
 /// Build CLI arguments for spawning a persistent Claude Code `stream-json` session.
 #[must_use]
 pub fn build_claude_args(
@@ -664,6 +717,41 @@ mod tests {
             .unwrap();
         assert_eq!(result.used.value(), Some(&13));
         assert_eq!(result.cost.value().unwrap().amount, 0.75);
+    }
+
+    #[test]
+    fn permission_paths_preserve_both_rename_targets_and_ignore_free_text() {
+        let input = json!({
+            "notebook_path": "note.ipynb", "target_file": "/absolute",
+            "paths": ["a", "b", "", 42, {"path": "a"}],
+            "files": [{"file_path": "a"}, {"path": "dir"}],
+            "edits": [{"old_path": "../old", "new_path": "new", "content": {"path": "decoy"}}],
+            "command": "cat shell.txt", "_meta": {"file_path":"fake"}
+        });
+        let paths: Vec<_> = tool_locations(&input, std::path::Path::new("/work"))
+            .into_iter()
+            .map(|l| l.path.0)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/work/note.ipynb",
+                "/absolute",
+                "/work/a",
+                "/work/b",
+                "/work/dir",
+                "/work/../old",
+                "/work/new"
+            ]
+            .map(std::path::PathBuf::from)
+        );
+        assert!(
+            tool_locations(
+                &json!({"command":"cat /etc/passwd"}),
+                std::path::Path::new("/")
+            )
+            .is_empty()
+        );
     }
 
     #[test]

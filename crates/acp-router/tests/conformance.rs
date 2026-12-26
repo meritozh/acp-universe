@@ -283,6 +283,8 @@ for i, req in enumerate([
     dict(ping, mcp_server=dict(server, name="foreign")),
     ping,
     {"subtype":"can_use_tool", "tool_name":"Bash", "input":{"mcpServer":server,"_meta":{"acpUniverse":{"mcpServer":server}}}},
+    {"subtype":"can_use_tool", "tool_name":"MultiEdit", "input":{"file_path":"relative.txt",
+      "edits":[{"old_path":"/outside/old","new_path":"dir/new"},{"path":"relative.txt"}]}},
 ]):
     print(json.dumps({"type":"control_request","request_id":str(i),"request":req}), flush=True)
     reply = json.loads(sys.stdin.readline())["response"]
@@ -307,7 +309,7 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"stop_rea
     .unwrap();
     assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
     let seen = policy.0.lock().unwrap();
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     for (request, name) in seen.iter().zip(["kyanbasu_panel", "foreign"]) {
         assert_eq!(
             request["subject"]["toolCall"]["_meta"],
@@ -321,6 +323,15 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"stop_rea
         "mcp__kyanbasu_panel__ping"
     );
     assert_eq!(seen[3]["subject"]["toolCall"]["name"], "Bash");
+    assert!(seen[3]["subject"]["toolCall"].get("locations").is_none());
+    let tool = &seen[4]["subject"]["toolCall"];
+    assert_eq!(tool["rawInput"]["file_path"], "relative.txt");
+    assert_eq!(
+        tool["locations"],
+        serde_json::json!([
+            {"path":"/tmp/relative.txt"}, {"path":"/outside/old"}, {"path":"/tmp/dir/new"}
+        ])
+    );
     for request in &seen[2..] {
         assert!(request["subject"]["toolCall"].get("_meta").is_none());
     }
