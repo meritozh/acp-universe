@@ -66,7 +66,7 @@ fn alive(pid: &str) -> bool {
 #[tokio::test]
 async fn launch_options_and_awaited_connection_close() {
     assert!(std::env::var_os("HOME").is_some());
-    for kind in [HarnessKind::Claude, HarnessKind::Codex] {
+    for kind in HarnessKind::ALL {
         let (fixture, _) = Fixture::new("launch", kind == HarnessKind::Codex);
         let config = HarnessConfig::new()
             .with_binary(fixture.0.join("cli"))
@@ -75,10 +75,12 @@ async fn launch_options_and_awaited_connection_close() {
             .with_env("PATH", std::env::var("PATH").unwrap())
             .with_env("CASE", "drop-launch")
             .with_command_wrapper([
-                "/bin/sh", "-ec",
+                "/bin/sh",
+                "-ec",
                 r#"test -z "$HOME" && test "$CASE" = drop-launch && test "$1" -ef "./cli" || exit 42
                    printf '%s\n' "$0" "$2" > wrapped
-                   exec "$@""#, "prefix with spaces",
+                   exec "$@""#,
+                "prefix with spaces",
             ]);
         let agent = acp_router::UniverseAgent::from_config(kind, config);
         timeout(5 * SECOND, async {
@@ -94,7 +96,8 @@ async fn launch_options_and_awaited_connection_close() {
                 Some(match kind {
                     HarnessKind::Claude => "-p",
                     HarnessKind::Codex => "app-server",
-                    _ => unreachable!(),
+                    HarnessKind::Antigravity => "acp",
+                    HarnessKind::Grok => "agent",
                 })
             );
             let pids = fs::read_to_string(fixture.0.join("pids")).unwrap();
@@ -109,8 +112,62 @@ async fn launch_options_and_awaited_connection_close() {
 }
 
 #[tokio::test]
+async fn custom_native_bridge_observes_lines_without_unlocking_grok() {
+    use acp::{AcpAgentConfig, LineDirection};
+    let (fixture, _) = Fixture::new("custom", false);
+    let config = AcpAgentConfig::new(fixture.0.join("cli"))
+        .arg("custom")
+        .env("CASE", "custom")
+        .env("PATH", std::env::var("PATH").unwrap());
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = lines.clone();
+    let bridge = acp_router::NativeAcpBridge::custom("My Agent", config)
+        .with_cwd(&fixture.0)
+        .with_clear_env(true)
+        .with_command_wrapper([
+            "/bin/sh",
+            "-ec",
+            r#"test -z "$HOME"; test "$1" -ef ./cli; echo observer >&2; exec "$@""#,
+            "wrapper",
+        ])
+        .with_observer(Arc::new(move |line, dir| {
+            observed.lock().unwrap().push((line.to_owned(), dir));
+        }));
+    assert!(bridge.kind().is_none());
+    let (client, _) = UniverseClient::connect(bridge, ClientOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(client.initialize_response().info.name, "My Agent");
+    assert_eq!(
+        client
+            .ext_request("_x.ai/test", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        acp::ErrorCode::METHOD_NOT_FOUND
+    );
+    client.close().await.unwrap();
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|(line, dir)| *dir == LineDirection::Stdin && line.contains("initialize"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|(line, dir)| *dir == LineDirection::Stdout && line.contains("protocolVersion"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|(line, dir)| *dir == LineDirection::Stderr && line == "observer")
+    );
+}
+
+#[tokio::test]
 async fn startup_and_turn_exit_include_bounded_stderr() {
-    for kind in [HarnessKind::Claude, HarnessKind::Codex] {
+    for kind in HarnessKind::ALL {
         let (fixture, _) = Fixture::new("diagnostics", kind == HarnessKind::Codex);
         for startup in [false, true] {
             let bin = fixture.0.join("cli");
@@ -123,13 +180,14 @@ if not {startup}:
     for line in sys.stdin:
         req = json.loads(line)
         method = req.get("method")
-        if method == "turn/start" or req.get("type") == "user": break
-        if method == "initialize": result = {{}}
+        if method in ["session/prompt", "turn/start"] or req.get("type") == "user": break
+        if method == "initialize": result = dict(protocolVersion=1, agentCapabilities={{}})
+        elif method == "session/new": result = dict(sessionId="T")
         elif method == "thread/start":
             result = dict(thread=dict(id="T"), approvalPolicy="on-request",
                           approvalsReviewer="user", sandbox=dict(type="workspaceWrite"))
         else: continue
-        print(json.dumps(dict(id=req["id"], result=result)), flush=True)
+        print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
 sys.stderr.write("discarded" + "x"*10000 + "final diagnostic")
 sys.exit(2)
 "#,

@@ -135,7 +135,14 @@ The workspace tests exercise the following behavior with mock subprocesses.
   server instead of trusting display text. Codex file-change approvals include the
   matching patch under `subject.toolCall.rawInput.changes`.
 - Each connection owns its CLI process group: closing it sends TERM, then KILL.
-  Cancelling before the turn id is known is latched. CLI stderr is redacted.
+  Awaiting the client close waits for process teardown. Cancelling before the turn id
+  is known is latched. Unexpected exits include the last 4 KiB of stderr, withheld
+  for launches with explicit environment variables or MCP configuration.
+- Use `HarnessConfig::with_command_wrapper`, `with_clear_env` and `with_cwd` to
+  control child execution. The wrapper is an argv prefix, without shell parsing.
+  Claude uses the requested session directory when no launch directory is set.
+  `NativeAcpBridge::custom(name, AcpAgentConfig)` exposes the same builders for
+  any v1 stdio agent and has no built-in harness identity (`kind() == None`).
 - Standard permission options include `allow_always`; a host that wants once-only
   decisions must refuse it.
 - For v1-only upstream harnesses (Grok/Antigravity), the internal adapter synthesises the v2

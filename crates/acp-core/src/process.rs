@@ -17,6 +17,36 @@ use crate::harness::{HarnessConfig, HarnessHealth, HarnessKind};
 
 const MAX_STDERR_BYTES: usize = 4096;
 
+/// Reassemble observed lines across arbitrary pipe read/write boundaries.
+pub(crate) fn observe_lines(
+    observer: Option<crate::LineObserver>,
+    direction: crate::acp::LineDirection,
+) -> impl FnMut(&[u8]) {
+    let mut line = Vec::new();
+    move |bytes| {
+        let Some(observer) = &observer else { return };
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let limit = if direction == crate::acp::LineDirection::Stderr {
+                MAX_STDERR_BYTES.saturating_sub(line.len())
+            } else {
+                part.len()
+            };
+            line.extend_from_slice(&part[..part.len().min(limit)]);
+            if part.ends_with(b"\n") {
+                observer(
+                    String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']),
+                    direction,
+                );
+                line.clear();
+            }
+        }
+        if bytes.is_empty() && !line.is_empty() {
+            observer(&String::from_utf8_lossy(&line), direction);
+            line.clear();
+        }
+    }
+}
+
 /// Resolve a binary name or path against `$PATH`.
 #[must_use]
 pub fn resolve_binary(bin: &Path) -> Option<PathBuf> {
@@ -169,6 +199,7 @@ impl ManagedProcess {
         binary: &Path,
         args: &[String],
         opts: SpawnOptions<'_>,
+        observer: Option<crate::LineObserver>,
     ) -> Result<(Self, ChildStdin, ChildStdout)> {
         let mut cmd = opts.command(binary);
         cmd.args(args)
@@ -187,7 +218,10 @@ impl ManagedProcess {
         let group = ProcessGroup(child.id().expect("new child has a PID") as libc::pid_t);
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut stderr = tokio_util::io::InspectReader::new(
+            child.stderr.take().expect("piped stderr"),
+            observe_lines(observer, crate::acp::LineDirection::Stderr),
+        );
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_BYTES)));
         let tail = stderr_tail.clone();
         let (stop, mut stopping) = watch::channel(());
@@ -332,7 +366,7 @@ impl JsonLinesProcess {
         let command_label = binary.display().to_string();
         debug!(command = %command_label, "spawning JSON-lines subprocess");
         let (process, mut child_stdin, child_stdout) =
-            ManagedProcess::spawn(binary, args, options)?;
+            ManagedProcess::spawn(binary, args, options, None)?;
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<String>();
         let mut io = JoinSet::new();

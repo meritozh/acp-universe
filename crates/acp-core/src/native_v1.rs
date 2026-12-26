@@ -11,15 +11,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::io::{InspectReader, InspectWriter};
 use tracing::{debug, warn};
 
 use crate::acp::{
-    self, AcpAgent, AcpAgentConfig, Agent, Client,
+    self, Agent, Client, LineDirection,
     v1::{ConnectionTo as V1Connection, Responder as V1Responder, schema as v1},
 };
+use crate::process::{ManagedProcess, observe_lines};
 use crate::schema as v2;
 use crate::server::{AgentBackend, SessionContext};
-use crate::{HarnessKind, LineObserver};
+use crate::{HarnessKind, NativeAcpBridge};
 
 type V1Handle = V1Connection<Agent>;
 
@@ -69,35 +72,75 @@ impl ActiveSession {
 struct Upstream {
     conn: V1Handle,
     init: v1::InitializeResponse,
+    transport: NativeTransport,
+}
+
+impl Upstream {
+    async fn request<R: acp::JsonRpcRequest>(&self, req: R) -> acp::Result<R::Response> {
+        match self.conn.send_request(req).block_task().await {
+            Err(err)
+                if acp::is_incoming_transport_closed(&err)
+                    || acp::is_connection_terminated(&err)
+                    || self.conn.is_incoming_closed() =>
+            {
+                self.transport.shutdown().await;
+                Err(self.transport.diagnostic(err))
+            }
+            result => result,
+        }
+    }
+}
+
+struct NativeTransport {
+    process: Arc<ManagedProcess>,
+    driver: tokio::sync::Mutex<tokio::task::JoinSet<acp::Result<()>>>,
+}
+
+impl NativeTransport {
+    async fn shutdown(&self) {
+        self.process.shutdown().await;
+        let mut driver = self.driver.lock().await;
+        while let Some(result) = driver.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(code = ?err.code, "v1 native bridge driver ended"),
+                Err(err) => warn!(%err, "v1 native bridge task failed"),
+            }
+        }
+    }
+
+    fn diagnostic(&self, err: acp::Error) -> acp::Error {
+        let tail = self.process.stderr_snapshot();
+        if tail.trim().is_empty() {
+            return err;
+        }
+        let detail = err
+            .data
+            .as_ref()
+            .and_then(|data| data.as_str())
+            .unwrap_or(&err.message);
+        let message = format!("{detail}: {}", tail.trim());
+        err.data(message)
+    }
 }
 
 type Registry = Arc<Mutex<HashMap<String, ActiveSession>>>;
 
 /// An [`AgentBackend`] backed by a native ACP v1 subprocess.
 pub(crate) struct V1RemoteBackend {
-    kind: HarnessKind,
-    config: AcpAgentConfig,
-    observer: Option<LineObserver>,
+    bridge: NativeAcpBridge,
     registry: Registry,
     inner: tokio::sync::OnceCell<Upstream>,
-    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
     seq: std::sync::atomic::AtomicU64,
 }
 
 impl V1RemoteBackend {
     #[must_use]
-    pub(crate) fn new(
-        kind: HarnessKind,
-        config: AcpAgentConfig,
-        observer: Option<LineObserver>,
-    ) -> Self {
+    pub(crate) fn new(bridge: NativeAcpBridge) -> Self {
         Self {
-            kind,
-            config,
-            observer,
+            bridge,
             registry: Arc::new(Mutex::new(HashMap::new())),
             inner: tokio::sync::OnceCell::new(),
-            driver: Mutex::new(None),
             seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -111,18 +154,28 @@ impl V1RemoteBackend {
     }
 
     async fn start(&self) -> acp::Result<Upstream> {
-        let agent = AcpAgent::new(self.config.clone());
-        let agent = if let Some(observer) = self.observer.clone() {
-            agent.with_debug(move |line, dir| observer(line, dir))
-        } else {
-            agent
-        };
+        let config = self.bridge.agent_config();
+        let observer = self.bridge.observer.clone();
+        let (process, stdin, stdout) = ManagedProcess::spawn(
+            config.command(),
+            config.arguments(),
+            self.bridge.launch_options(),
+            observer.clone(),
+        )?;
+        let process = Arc::new(process);
+        let agent = acp::ByteStreams::new(
+            InspectWriter::new(stdin, observe_lines(observer.clone(), LineDirection::Stdin))
+                .compat_write(),
+            InspectReader::new(stdout, observe_lines(observer, LineDirection::Stdout)).compat(),
+        );
 
         let registry_notif = self.registry.clone();
         let registry_perm = self.registry.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
-        let driver = tokio::spawn(async move {
+        let mut driver = tokio::task::JoinSet::new();
+        let on_exit = Arc::downgrade(&process);
+        driver.spawn(async move {
             let result = Client
                 .v1()
                 .on_receive_notification(
@@ -161,10 +214,7 @@ impl V1RemoteBackend {
                                 acp::Error::invalid_params().data("upstream did not select ACP v1")
                             );
                         }
-                        Ok(Upstream {
-                            conn: cx.clone(),
-                            init,
-                        })
+                        Ok((cx.clone(), init))
                     });
                     let ready = result.is_ok();
                     if ready_tx.send(result).is_ok() && ready {
@@ -173,23 +223,29 @@ impl V1RemoteBackend {
                     Ok(())
                 })
                 .await;
-            if let Err(err) = result {
-                warn!(%err, "v1 native bridge driver ended");
+            // EOF can arrive while the group leader or a descendant is still alive.
+            if let Some(process) = on_exit.upgrade() {
+                process.shutdown().await;
             }
+            result
         });
 
-        *self.driver.lock().expect("driver lock poisoned") = Some(driver);
-
-        ready_rx
-            .await
-            .map_err(|_| acp::Error::internal_error().data("v1 upstream exited during init"))?
-    }
-}
-
-impl Drop for V1RemoteBackend {
-    fn drop(&mut self) {
-        if let Some(handle) = self.driver.lock().expect("driver lock poisoned").take() {
-            handle.abort();
+        let transport = NativeTransport {
+            process,
+            driver: tokio::sync::Mutex::new(driver),
+        };
+        match ready_rx.await.unwrap_or_else(|_| {
+            Err(acp::Error::internal_error().data("v1 upstream exited during init"))
+        }) {
+            Ok((conn, init)) => Ok(Upstream {
+                conn,
+                init,
+                transport,
+            }),
+            Err(err) => {
+                transport.shutdown().await;
+                Err(transport.diagnostic(err))
+            }
         }
     }
 }
@@ -257,7 +313,7 @@ impl AgentBackend for V1RemoteBackend {
                 .title(info.title.clone())
                 .meta(info.meta.clone());
         }
-        v2::Implementation::new(self.kind.display_name(), env!("CARGO_PKG_VERSION"))
+        v2::Implementation::new(self.bridge.name.clone(), env!("CARGO_PKG_VERSION"))
     }
 
     fn capabilities(&self) -> v2::AgentCapabilities {
@@ -349,9 +405,7 @@ impl AgentBackend for V1RemoteBackend {
             return Err(acp::Error::invalid_params().data("unknown login method"));
         }
         let resp = up
-            .conn
-            .send_request(v1::AuthenticateRequest::new(req.method_id.0.to_string()).meta(req.meta))
-            .block_task()
+            .request(v1::AuthenticateRequest::new(req.method_id.0.to_string()).meta(req.meta))
             .await?;
         Ok(v2::LoginAuthResponse::new().meta(resp.meta))
     }
@@ -361,11 +415,7 @@ impl AgentBackend for V1RemoteBackend {
         if self.auth_methods().is_empty() {
             return Err(acp::Error::method_not_found());
         }
-        let resp = up
-            .conn
-            .send_request(v1::LogoutRequest::new().meta(req.meta))
-            .block_task()
-            .await?;
+        let resp = up.request(v1::LogoutRequest::new().meta(req.meta)).await?;
         Ok(v2::LogoutAuthResponse::new().meta(resp.meta))
     }
 
@@ -374,6 +424,13 @@ impl AgentBackend for V1RemoteBackend {
             .get_or_try_init(|| self.start())
             .await
             .map(|_| ())
+    }
+
+    async fn shutdown(&self) {
+        self.registry.lock().unwrap().clear();
+        if let Some(up) = self.inner.get() {
+            up.transport.shutdown().await;
+        }
     }
 
     fn supports_replay(&self) -> bool {
@@ -388,11 +445,14 @@ impl AgentBackend for V1RemoteBackend {
         cx: SessionContext,
     ) -> acp::Result<v2::NewSessionResponse> {
         let up = self.upstream()?;
+        if !req.mcp_servers.is_empty() {
+            up.transport.process.redact();
+        }
         let mcp = mcp_servers(req.mcp_servers, &up.init.agent_capabilities)?;
         let request = v1::NewSessionRequest::new(req.cwd.0)
             .mcp_servers(mcp)
             .meta(req.meta);
-        let resp = up.conn.send_request(request).block_task().await?;
+        let resp = up.request(request).await?;
         let sid = resp.session_id.0.to_string();
         let options = resp
             .config_options
@@ -415,6 +475,9 @@ impl AgentBackend for V1RemoteBackend {
     ) -> acp::Result<v2::ResumeSessionResponse> {
         let up = self.upstream()?;
         let caps = &up.init.agent_capabilities;
+        if !req.mcp_servers.is_empty() {
+            up.transport.process.redact();
+        }
         let mcp = mcp_servers(req.mcp_servers, caps)?;
         let sid = req.session_id.0.to_string();
         let id = v1::SessionId::new(sid.clone());
@@ -428,13 +491,13 @@ impl AgentBackend for V1RemoteBackend {
                 let request = v1::ResumeSessionRequest::new(id, req.cwd.0)
                     .mcp_servers(mcp)
                     .meta(req.meta);
-                let resp = up.conn.send_request(request).block_task().await?;
+                let resp = up.request(request).await?;
                 (resp.config_options, resp.meta)
             } else if caps.load_session {
                 let request = v1::LoadSessionRequest::new(id, req.cwd.0)
                     .mcp_servers(mcp)
                     .meta(req.meta);
-                let resp = up.conn.send_request(request).block_task().await?;
+                let resp = up.request(request).await?;
                 (resp.config_options, resp.meta)
             } else {
                 return Err(acp::Error::invalid_params().data("upstream cannot resume sessions"));
@@ -497,7 +560,7 @@ impl AgentBackend for V1RemoteBackend {
             *session = ActiveSession::new(cx, format!("turn-{}", self.next_seq()), None);
         }
         let request = v1::PromptRequest::new(v1::SessionId::new(sid), blocks).meta(req.meta);
-        let resp = up.conn.send_request(request).block_task().await?;
+        let resp = up.request(request).await?;
         Ok(match resp.stop_reason {
             v1::StopReason::EndTurn => v2::StopReason::EndTurn,
             v1::StopReason::Cancelled => v2::StopReason::Cancelled,
@@ -526,12 +589,10 @@ impl AgentBackend for V1RemoteBackend {
             .close
             .is_some()
         {
-            up.conn
-                .send_request(v1::CloseSessionRequest::new(v1::SessionId::new(
-                    sid.0.to_string(),
-                )))
-                .block_task()
-                .await?;
+            up.request(v1::CloseSessionRequest::new(v1::SessionId::new(
+                sid.0.to_string(),
+            )))
+            .await?;
         }
         Ok(())
     }
@@ -541,7 +602,7 @@ impl AgentBackend for V1RemoteBackend {
         req: v2::SetSessionConfigOptionRequest,
         _cx: SessionContext,
     ) -> acp::Result<v2::SetSessionConfigOptionResponse> {
-        let conn = &self.upstream()?.conn;
+        let up = self.upstream()?;
         let sid = req.session_id.0.to_string();
         let config_id = req.config_id.0.to_string();
         let value = match req.value {
@@ -567,7 +628,7 @@ impl AgentBackend for V1RemoteBackend {
             value,
         )
         .meta(req.meta);
-        let v1_resp = conn.send_request(v1_req).block_task().await?;
+        let v1_resp = up.request(v1_req).await?;
         let options = convert_config_options(&v1_resp.config_options)?;
         Ok(v2::SetSessionConfigOptionResponse::new(options).meta(v1_resp.meta))
     }
@@ -578,15 +639,15 @@ impl AgentBackend for V1RemoteBackend {
         params: serde_json::Value,
         _cx: SessionContext,
     ) -> acp::Result<serde_json::Value> {
-        let conn = &self.upstream()?.conn;
+        let up = self.upstream()?;
         if method.starts_with("_codex/")
             || method.starts_with("_anthropic/")
-            || (method.starts_with("_x.ai/") && self.kind != HarnessKind::Grok)
+            || (method.starts_with("_x.ai/") && self.bridge.kind() != Some(HarnessKind::Grok))
         {
             return Err(acp::Error::method_not_found());
         }
         let msg = acp::UntypedMessage::new(method, params)?;
-        conn.send_request(msg).block_task().await
+        up.request(msg).await
     }
 }
 

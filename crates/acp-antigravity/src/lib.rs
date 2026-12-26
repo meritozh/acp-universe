@@ -139,7 +139,8 @@ impl AntigravityBridge {
     #[must_use]
     pub fn new(config: AntigravityConfig) -> Self {
         let agent_cfg = config.to_acp_agent_config();
-        let bridge = NativeAcpBridge::new(HarnessKind::Antigravity, agent_cfg);
+        let bridge = NativeAcpBridge::new(HarnessKind::Antigravity, agent_cfg)
+            .with_launch_options((&config.base).into());
         Self { config, bridge }
     }
 
@@ -189,6 +190,22 @@ impl ConnectTo<Client> for AntigravityBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_native_launch_options() {
+        let bridge = AntigravityBridge::from_harness_config(
+            HarnessConfig::new()
+                .with_cwd("/work")
+                .with_command_wrapper(["wrap", "one argument"])
+                .with_clear_env(true)
+                .with_env("KEY", "value"),
+        );
+        let options = bridge.bridge.launch_options();
+        assert_eq!(options.cwd, Some(std::path::Path::new("/work")));
+        assert_eq!(options.command_wrapper, ["wrap", "one argument"]);
+        assert!(options.clear_env);
+        assert_eq!(options.env["KEY"], "value");
+    }
 
     #[test]
     fn builds_default_agy_acp_args() {

@@ -13,7 +13,7 @@ codex = sys.argv[1] == "app-server"
 
 
 def send(**frame):
-    print(json.dumps(frame), flush=True)
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
 
 
 def complete(turn, status):
@@ -42,7 +42,10 @@ for line in sys.stdin:
         if case == "drop-init":
             Path("init").touch()
             time.sleep(30)
-        send(id=req["id"], result={})
+        result = {} if codex else dict(protocolVersion=1, agentCapabilities={})
+        send(id=req["id"], result=result)
+    elif method == "session/new":
+        send(id=req["id"], result=dict(sessionId="T"))
     elif method == "thread/start":
         threads += 1
         thread_id = "U" if threads == 2 else "T"
