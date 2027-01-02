@@ -92,6 +92,7 @@ pub(crate) fn tool_locations(input: &Value, cwd: &std::path::Path) -> Vec<v2::To
 #[must_use]
 pub fn build_claude_args(
     base: &HarnessConfig,
+    model: Option<&str>,
     resume_session_id: Option<&str>,
     session_uuid: Option<&str>,
     mcp_config_json: Option<&str>,
@@ -128,9 +129,9 @@ pub fn build_claude_args(
     if bare {
         args.push("--bare".to_owned());
     }
-    if let Some(model) = &base.model {
+    if let Some(model) = model {
         args.push("--model".to_owned());
-        args.push(model.clone());
+        args.push(model.to_owned());
     }
     if let Some(effort) = &base.effort {
         args.push("--effort".to_owned());
@@ -822,14 +823,23 @@ mod tests {
             .with_model("sonnet")
             .with_effort("high")
             .with_permission_mode(PermissionMode::AcceptEdits);
-        let args = build_claude_args(&base, None, Some("1111-2222"), None, false, true);
+        let args = build_claude_args(
+            &base,
+            Some("opus"),
+            None,
+            Some("1111-2222"),
+            None,
+            false,
+            true,
+        );
         assert!(args.contains(&"--input-format".to_owned()));
         assert!(args.contains(&"stream-json".to_owned()));
         assert!(args.contains(&"--include-partial-messages".to_owned()));
         assert!(args.contains(&"--forward-subagent-text".to_owned()));
         assert!(args.contains(&"acceptEdits".to_owned()));
         assert!(args.contains(&"--model".to_owned()));
-        assert!(args.contains(&"sonnet".to_owned()));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "opus"]));
+        assert!(!args.contains(&"sonnet".to_owned()));
 
         for mode in [
             PermissionMode::Ask,
@@ -837,7 +847,7 @@ mod tests {
             PermissionMode::AcceptEdits,
         ] {
             let base = HarnessConfig::new().with_permission_mode(mode);
-            let args = build_claude_args(&base, None, None, None, false, false);
+            let args = build_claude_args(&base, None, None, None, None, false, false);
             for (flag, value) in [
                 ("--permission-prompts", "host"),
                 ("--permission-prompt-tool", "stdio"),
@@ -852,7 +862,7 @@ mod tests {
             );
         }
         let base = HarnessConfig::new().with_permission_mode(PermissionMode::AutoApprove);
-        let args = build_claude_args(&base, None, None, None, false, false);
+        let args = build_claude_args(&base, None, None, None, None, false, false);
         assert!(!args.iter().any(|arg| arg == "--permission-prompt-tool"));
     }
 

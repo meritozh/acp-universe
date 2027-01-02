@@ -23,7 +23,7 @@ use acp_core::schema::{
     SessionId, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
     ToolCallId, ToolCallUpdate,
 };
-use acp_core::session_model::ModelChoice;
+use acp_core::session_model::{ModelChoice, include_model, select_model};
 use acp_core::{
     AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
@@ -177,6 +177,7 @@ impl ClaudeSessionHandle {
         config: &ClaudeConfig,
         cwd: PathBuf,
         resume_id: Option<String>,
+        selected_model: Option<&str>,
         mcp_servers: &[McpServer],
     ) -> acp::Result<Arc<Self>> {
         let session_id = resume_id
@@ -186,8 +187,13 @@ impl ClaudeSessionHandle {
         let merged_mcp = mcp_servers_to_claude_json(mcp_servers, config.mcp_config_json.as_deref());
 
         let binary = config.base.effective_binary(HarnessKind::Claude);
+        let launch = config.base.model.as_deref();
+        let model = selected_model
+            .or(launch)
+            .filter(|id| *id != "default" || launch.is_some());
         let args = build_claude_args(
             &config.base,
+            model,
             resume_id.as_deref(),
             resume_id.is_none().then_some(session_id.as_str()),
             merged_mcp.as_deref(),
@@ -325,7 +331,7 @@ impl ClaudeSessionHandle {
             .clone()
             .unwrap_or_else(|| "high".to_owned());
 
-        let current = config.base.model.as_deref().unwrap_or("default");
+        let current = model.unwrap_or("default");
         let mut handle = Self {
             session_id,
             process,
@@ -343,7 +349,12 @@ impl ClaudeSessionHandle {
             .control(json!({"subtype":"initialize"}), CONTROL_TIMEOUT)
             .await
         {
-            Ok(response) => handle.models = protocol::claude_models(&response, current),
+            Ok(response) => {
+                handle.models = protocol::claude_models(&response, current);
+                // A resumed process can start on a different model. Keep the
+                // original launch choice available for switching back.
+                include_model(&mut handle.models, launch.unwrap_or("default"));
+            }
             Err(_) => debug!("Claude control initialization unavailable"),
         }
         Ok(Arc::new(handle))
@@ -683,7 +694,8 @@ impl AgentBackend for ClaudeBackend {
         _cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
         let handle =
-            ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, &req.mcp_servers).await?;
+            ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, None, &req.mcp_servers)
+                .await?;
         let session_id = handle.session_id.clone();
         let options = handle.config_options().await;
         self.sessions
@@ -699,9 +711,19 @@ impl AgentBackend for ClaudeBackend {
         _cx: SessionContext,
     ) -> acp::Result<ResumeSessionResponse> {
         let id = req.session_id.0.to_string();
-        let handle =
-            ClaudeSessionHandle::spawn(&self.config, req.cwd.0, Some(id.clone()), &req.mcp_servers)
-                .await?;
+        let previous = self.sessions.lock().await.get(&id).cloned();
+        let selected = match previous {
+            Some(handle) => Some(handle.model.lock().await.clone()),
+            None => None,
+        };
+        let handle = ClaudeSessionHandle::spawn(
+            &self.config,
+            req.cwd.0,
+            Some(id.clone()),
+            selected.as_deref(),
+            &req.mcp_servers,
+        )
+        .await?;
         let options = handle.config_options().await;
         let previous = self.sessions.lock().await.insert(id, handle);
         if let Some(previous) = previous {
@@ -809,6 +831,20 @@ impl AgentBackend for ClaudeBackend {
             .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
 
         match req.config_id.0.as_ref() {
+            "model" => {
+                let choice = select_model(&req.value, &session.models)?;
+                let mut model = session.model.lock().await;
+                session
+                    .control(
+                        json!({"subtype":"set_model","model":choice.id}),
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|_| {
+                        acp::Error::internal_error().data("Claude did not confirm set_model")
+                    })?;
+                model.clone_from(&choice.id);
+            }
             "thought_level" => {
                 let SessionConfigOptionValue::Id { value: val } = &req.value else {
                     return Err(acp::Error::invalid_params()
@@ -871,7 +907,7 @@ impl AgentBackend for ClaudeBackend {
         }
 
         let options = session.config_options().await;
-        let _ = cx.send_config_options(&SessionId::new(session_id), options.clone());
+        cx.send_config_options(&req.session_id, options.clone())?;
         Ok(SetSessionConfigOptionResponse::new(options))
     }
 
@@ -988,9 +1024,10 @@ for line in sys.stdin:
         let config = HarnessConfig::new()
             .with_binary("/unused")
             .with_command_wrapper(["python3", "-c", script]);
-        let session = ClaudeSessionHandle::spawn(&config.into(), std::env::temp_dir(), None, &[])
-            .await
-            .unwrap();
+        let session =
+            ClaudeSessionHandle::spawn(&config.into(), std::env::temp_dir(), None, None, &[])
+                .await
+                .unwrap();
         let send = |kind: &str| session.control(json!({"subtype":kind}), CONTROL_TIMEOUT);
         let (first, second) = tokio::join!(biased; send("first"), send("second"));
         assert_eq!(first.unwrap(), json!({"ok":true}));

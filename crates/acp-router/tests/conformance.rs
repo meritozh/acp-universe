@@ -1076,6 +1076,14 @@ for line in sys.stdin:
         let options = new.config_options;
         if matches!(case, "error" | "empty") {
             assert_eq!(options.len(), 2);
+            assert_eq!(
+                client
+                    .set_config_option(new.session_id.clone(), "model", "default")
+                    .await
+                    .unwrap_err()
+                    .code,
+                acp::ErrorCode::INVALID_PARAMS
+            );
         } else {
             assert_eq!(options.len(), 3);
             assert_eq!(
@@ -1094,6 +1102,124 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(resumed.config_options, options);
         client.close().await.unwrap();
+    }
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn claude_confirms_model_switches_and_restores_the_selection_on_resume() {
+    let bin = write_executable_script(
+        "mock-claude-selection",
+        r#"#!/usr/bin/env python3
+import sys, json
+def record(value):
+    with open(sys.argv[0]+".log", "a") as log:
+        print(json.dumps(value),file=log)
+record(dict(resume="--resume" in sys.argv,
+            model=sys.argv[sys.argv.index("--model")+1] if "--model" in sys.argv else None))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] != "control_request": continue
+    req = msg["request"]
+    reply = dict(subtype="success",request_id=msg["request_id"])
+    if req["subtype"] == "initialize":
+        reply["response"] = dict(models=[dict(value=x) for x in ["default","opus","denied"]])
+    elif req["subtype"] == "set_model":
+        record(req)
+        if req["model"] == "denied":
+            reply.update(subtype="error",error="not available")
+    else: continue
+    print(json.dumps(dict(type="control_response",response=reply)),flush=True)
+"#,
+    );
+    for launch in [None, Some("custom")] {
+        let mut base = HarnessConfig::new().with_binary(&bin);
+        if let Some(id) = launch {
+            base = base.with_model(id);
+        }
+        let agent = ClaudeAgent::from_harness_config(base);
+        let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let new = client
+            .new_session_with_response("/tmp", vec![])
+            .await
+            .unwrap();
+        let sid = new.session_id;
+        let initial = launch.unwrap_or("default");
+        check_select(&new.config_options[0], "model", initial);
+        for value in [v2::SessionConfigOptionValue::from("unknown"), true.into()] {
+            assert_eq!(
+                client
+                    .set_config_option(sid.clone(), "model", value)
+                    .await
+                    .unwrap_err()
+                    .code,
+                acp::ErrorCode::INVALID_PARAMS
+            );
+        }
+        let level = client.set_thought_level(sid.clone(), "max").await.unwrap();
+        expect_config_update(&mut events, &sid, &level.config_options).await;
+        let ultra = client
+            .set_claude_ultracode(sid.clone(), true)
+            .await
+            .unwrap();
+        expect_config_update(&mut events, &sid, &ultra.config_options).await;
+        let switched = client
+            .set_config_option(sid.clone(), "model", "opus")
+            .await
+            .unwrap();
+        check_select(&switched.config_options[0], "model", "opus");
+        assert_eq!(&switched.config_options[1..], &ultra.config_options[1..]);
+        check_select(&switched.config_options[1], "thought_level", "max");
+        assert_eq!(
+            serde_json::json!(switched.config_options[2])["currentValue"],
+            true
+        );
+        expect_config_update(&mut events, &sid, &switched.config_options).await;
+        assert_eq!(
+            client
+                .set_config_option(sid.clone(), "model", "denied")
+                .await
+                .unwrap_err()
+                .code,
+            acp::ErrorCode::INTERNAL_ERROR
+        );
+        let after_error = client.set_thought_level(sid.clone(), "low").await.unwrap();
+        check_select(&after_error.config_options[0], "model", "opus");
+        expect_config_update(&mut events, &sid, &after_error.config_options).await;
+        let resumed = client
+            .resume_session(sid.clone(), "/tmp", vec![])
+            .await
+            .unwrap();
+        check_select(&resumed.config_options[0], "model", "opus");
+        let back = client
+            .set_config_option(sid.clone(), "model", initial)
+            .await
+            .unwrap();
+        check_select(&back.config_options[0], "model", initial);
+        let restored = client.resume_session(sid, "/tmp", vec![]).await.unwrap();
+        check_select(&restored.config_options[0], "model", initial);
+        client.close().await.unwrap();
+
+        let log = bin.with_extension("log");
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            serde_json::json!(records),
+            serde_json::json!([
+                {"resume":false,"model":launch},
+                {"subtype":"set_model","model":"opus"},
+                {"subtype":"set_model","model":"denied"},
+                {"resume":true,"model":"opus"},
+                {"subtype":"set_model","model":initial},
+                {"resume":true,"model":launch}
+            ])
+        );
+        std::fs::remove_file(log).unwrap();
     }
     std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
 }
