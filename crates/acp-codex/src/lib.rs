@@ -26,7 +26,7 @@ use acp_core::schema::{
     SetSessionConfigOptionResponse, StopReason, ToolCallContent, ToolCallId, ToolCallUpdate,
     ToolKind,
 };
-use acp_core::session_model::include_model;
+use acp_core::session_model::{include_model, select_model};
 use acp_core::{
     AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
@@ -133,11 +133,10 @@ impl CodexSessionState {
         base: &HarnessConfig,
         cwd: PathBuf,
         cx: SessionContext,
-        reply: &Value,
+        model: Option<&str>,
         mut models: CodexModels,
     ) -> Self {
-        let model = reply["model"]
-            .as_str()
+        let model = model
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| base.model.clone());
@@ -617,6 +616,13 @@ async fn handle_server_notification(
     }
 
     match method {
+        "thread/settings/updated" | "model/rerouted" => {
+            // A server-side override is not a change to the user's selection.
+            trace!(
+                method,
+                thread_id, "Codex reported a runtime model or settings change"
+            );
+        }
         "thread/tokenUsage/updated" => {
             if let Some(usage) = protocol::token_usage(&params["tokenUsage"])
                 && let Some(cx) = resolve_session_cx(thread_id, active_turns, sessions).await
@@ -1174,8 +1180,13 @@ impl AgentBackend for CodexBackend {
             server.verify_tools(&thread_id, &resp["model"]).await?;
         }
 
-        let session =
-            CodexSessionState::new(&self.config.base, req.cwd.into_inner(), cx, &resp, models);
+        let session = CodexSessionState::new(
+            &self.config.base,
+            req.cwd.into_inner(),
+            cx,
+            resp["model"].as_str(),
+            models,
+        );
         let options = session.config_options();
 
         let mut sessions = server.sessions.lock().await;
@@ -1207,7 +1218,13 @@ impl AgentBackend for CodexBackend {
             "approvalPolicy": approval_policy,
             "sandbox": sandbox,
         });
-        if let Some(model) = &self.config.base.model {
+        let selected = server
+            .sessions
+            .lock()
+            .await
+            .get(&thread_id)
+            .and_then(|s| s.model.clone());
+        if let Some(model) = selected.as_ref().or(self.config.base.model.as_ref()) {
             params["model"] = json!(model);
         }
         if let Some(mcp_cfg) = mcp_servers_to_codex_config(&req.mcp_servers) {
@@ -1218,10 +1235,24 @@ impl AgentBackend for CodexBackend {
             server.request("thread/resume", params),
             server.session_models()
         );
-        let session =
-            CodexSessionState::new(&self.config.base, req.cwd.into_inner(), cx, &resp?, models);
+        let resp = resp?;
+        let mut sessions = server.sessions.lock().await;
+        let mut session = CodexSessionState::new(
+            &self.config.base,
+            req.cwd.into_inner(),
+            cx,
+            selected.as_deref().or_else(|| resp["model"].as_str()),
+            models,
+        );
+        if let Some(previous) = sessions.remove(&thread_id) {
+            session.effort = previous.effort;
+            // Keep the original hidden launch model even after switching away.
+            if previous.model.is_some() && !previous.models.choices.is_empty() {
+                session.models = previous.models;
+            }
+        }
         let options = session.config_options();
-        server.sessions.lock().await.insert(thread_id, session);
+        sessions.insert(thread_id, session);
 
         Ok(ResumeSessionResponse::new().config_options(options))
     }
@@ -1396,9 +1427,18 @@ impl AgentBackend for CodexBackend {
         cx: SessionContext,
     ) -> acp::Result<SetSessionConfigOptionResponse> {
         let server = self.ensure_server().await?;
-        let thread_id = req.session_id.0.to_string();
-
+        let mut sessions = server.sessions.lock().await;
+        let session = sessions
+            .get_mut(req.session_id.0.as_ref())
+            .ok_or_else(|| CoreError::SessionNotFound(req.session_id.0.to_string()))?;
         match req.config_id.0.as_ref() {
+            "model" => {
+                if session.model.is_none() {
+                    return Err(acp::Error::invalid_params().data("model selection unavailable"));
+                }
+                let model = select_model(&req.value, &session.models.choices)?;
+                session.model = Some(model.id.clone());
+            }
             "thought_level" => {
                 let SessionConfigOptionValue::Id { value: val } = &req.value else {
                     return Err(acp::Error::invalid_params()
@@ -1410,15 +1450,7 @@ impl AgentBackend for CodexBackend {
                         "invalid Codex thought_level `{level}`; expected low|medium|high|xhigh|persistent"
                     )));
                 }
-                let mut sessions = server.sessions.lock().await;
-                let Some(session) = sessions.get_mut(&thread_id) else {
-                    return Err(CoreError::SessionNotFound(thread_id).into());
-                };
                 session.effort = level.to_owned();
-                let options = session.config_options();
-                drop(sessions);
-                let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
-                Ok(SetSessionConfigOptionResponse::new(options))
             }
             "mode" => {
                 let SessionConfigOptionValue::Id { value: val } = &req.value else {
@@ -1430,20 +1462,18 @@ impl AgentBackend for CodexBackend {
                     .0
                     .parse()
                     .map_err(|msg: String| acp::Error::invalid_params().data(msg))?;
-                let mut sessions = server.sessions.lock().await;
-                let Some(session) = sessions.get_mut(&thread_id) else {
-                    return Err(CoreError::SessionNotFound(thread_id).into());
-                };
                 session.permission_mode = mode;
-                let options = session.config_options();
-                drop(sessions);
-                let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
-                Ok(SetSessionConfigOptionResponse::new(options))
             }
-            other => Err(acp::Error::invalid_params().data(format!(
-                "unknown Codex config option `{other}` (note: `ultracode` is Claude Code only)"
-            ))),
+            other => {
+                return Err(acp::Error::invalid_params().data(format!(
+                    "unknown Codex config option `{other}` (note: `ultracode` is Claude Code only)"
+                )));
+            }
         }
+        let options = session.config_options();
+        drop(sessions);
+        cx.send_config_options(&req.session_id, options.clone())?;
+        Ok(SetSessionConfigOptionResponse::new(options))
     }
 
     async fn ext_request(

@@ -786,6 +786,14 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(response.config_options.len(), 1);
         check_select(&response.config_options[0], "thought_level", "high");
+        assert_eq!(
+            client
+                .set_config_option(response.session_id, "model", "large")
+                .await
+                .unwrap_err()
+                .code,
+            acp::ErrorCode::INVALID_PARAMS
+        );
     }
     for current in ["large", "custom", "large"] {
         let response = client
@@ -804,6 +812,126 @@ for line in sys.stdin:
         assert_eq!(items[1].name, "Large");
         check_select(&options[1], "thought_level", "high");
     }
+    client.close().await.unwrap();
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+async fn expect_config_update(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<ClientEvent>,
+    sid: &v2::SessionId,
+    expected: &[v2::SessionConfigOption],
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(event) = events.recv().await {
+            if let ClientEvent::SessionUpdate { session_id, update } = event
+                && &session_id == sid
+                && let v2::SessionUpdate::ConfigOptionUpdate(cfg) = *update
+            {
+                assert_eq!(cfg.config_options, expected);
+                return;
+            }
+        }
+        panic!("missing config update");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn codex_model_switch_applies_to_turns_and_resume_only_in_that_session() {
+    let bin = write_executable_script(
+        "mock-codex-model",
+        r#"#!/usr/bin/env python3
+import sys, json
+def send(**msg):
+    print(json.dumps(msg),flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req["params"]
+    if method == "initialized": continue
+    result = {}
+    if method == "model/list":
+        result = dict(data=[dict(model="listed")])
+    elif method == "thread/start":
+        assert p["model"] == "launch"
+        result = dict(thread=dict(id="T"),model="custom",approvalPolicy="on-request",
+                      approvalsReviewer="user",sandbox=dict(type="workspaceWrite"))
+    elif method == "thread/resume":
+        assert p["model"] == ("listed" if p["threadId"] == "T" else "launch")
+        result = dict(model="resolved")
+    elif method == "turn/start":
+        assert p["model"] == "listed" and p["approvalPolicy"] == "never"
+        send(id=req["id"],result=dict(turn=dict(id="A")))
+        for notice in ["thread/settings/updated","model/rerouted"]:
+            send(method=notice,params=dict(threadId="T",model="other"))
+        send(method="turn/completed",params=dict(threadId="T",turn=dict(id="A",status="completed")))
+        continue
+    send(id=req["id"],result=result)
+"#,
+    );
+    let agent = CodexAgent::from_harness_config(
+        HarnessConfig::new().with_binary(&bin).with_model("launch"),
+    );
+    let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    let new = client
+        .new_session_with_response("/tmp", vec![])
+        .await
+        .unwrap();
+    let sid = new.session_id;
+    check_select(&new.config_options[0], "model", "custom");
+    for (id, value) in [
+        ("model", "unknown".into()),
+        ("model", true.into()),
+        ("ultracode", v2::SessionConfigOptionValue::from(true)),
+    ] {
+        assert_eq!(
+            client
+                .set_config_option(sid.clone(), id, value)
+                .await
+                .unwrap_err()
+                .code,
+            acp::ErrorCode::INVALID_PARAMS
+        );
+    }
+    let switched = client
+        .set_config_option(sid.clone(), "model", "listed")
+        .await
+        .unwrap();
+    check_select(&switched.config_options[0], "model", "listed");
+    check_select(&switched.config_options[1], "thought_level", "high");
+    expect_config_update(&mut events, &sid, &switched.config_options).await;
+    let mode = client
+        .set_config_option(sid.clone(), "mode", "auto")
+        .await
+        .unwrap();
+    assert_eq!(mode.config_options, switched.config_options);
+    client.send_prompt_text(sid.clone(), "test").await.unwrap();
+    assert_eq!(
+        terminal_stop(&mut events, &sid).await,
+        Some(v2::StopReason::EndTurn)
+    );
+    let resumed = client
+        .resume_session(sid.clone(), "/tmp", vec![])
+        .await
+        .unwrap();
+    assert_eq!(resumed.config_options, switched.config_options);
+    let other = client.resume_session("U", "/tmp", vec![]).await.unwrap();
+    check_select(&other.config_options[0], "model", "resolved");
+    assert_eq!(
+        client
+            .set_config_option("U", "model", "custom")
+            .await
+            .unwrap_err()
+            .code,
+        acp::ErrorCode::INVALID_PARAMS
+    );
+    let back = client
+        .set_config_option(sid, "model", "custom")
+        .await
+        .unwrap();
+    assert_eq!(back.config_options, new.config_options);
     client.close().await.unwrap();
     std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
 }
