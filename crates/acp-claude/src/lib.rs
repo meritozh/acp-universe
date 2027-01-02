@@ -23,6 +23,7 @@ use acp_core::schema::{
     SessionId, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
     ToolCallId, ToolCallUpdate,
 };
+use acp_core::session_model::ModelChoice;
 use acp_core::{
     AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
@@ -131,6 +132,8 @@ struct ClaudeSessionHandle {
     _dispatcher: JoinSet<()>,
     active_turn: Arc<Mutex<Option<ActiveTurnState>>>,
     pending_controls: Arc<ControlWaiters>,
+    models: Vec<ModelChoice>,
+    model: Mutex<String>,
     effort: Arc<Mutex<String>>,
     ultracode: Arc<AtomicBool>,
     /// Child subagent/task IDs announced by Dynamic Workflows so standard
@@ -139,6 +142,17 @@ struct ClaudeSessionHandle {
 }
 
 impl ClaudeSessionHandle {
+    async fn config_options(&self) -> Vec<v2::SessionConfigOption> {
+        let model = self.model.lock().await;
+        let effort = self.effort.lock().await;
+        claude_config_options(
+            &effort,
+            self.ultracode.load(Ordering::Relaxed),
+            &model,
+            &self.models,
+        )
+    }
+
     async fn control(&self, request: Value, timeout: Duration) -> ControlResult {
         let pending = PendingControl {
             id: Uuid::new_v4().to_string(),
@@ -311,23 +325,26 @@ impl ClaudeSessionHandle {
             .clone()
             .unwrap_or_else(|| "high".to_owned());
 
-        let handle = Self {
+        let current = config.base.model.as_deref().unwrap_or("default");
+        let mut handle = Self {
             session_id,
             process,
             _dispatcher: dispatcher,
             active_turn,
             pending_controls,
+            models: Vec::new(),
+            model: Mutex::new(current.to_owned()),
             effort: Arc::new(Mutex::new(initial_effort)),
             ultracode: Arc::new(AtomicBool::new(config.ultracode)),
             subagent_ids,
         };
         // Older Claude versions may not support the optional control handshake.
-        if handle
+        match handle
             .control(json!({"subtype":"initialize"}), CONTROL_TIMEOUT)
             .await
-            .is_err()
         {
-            debug!("Claude control initialization unavailable");
+            Ok(response) => handle.models = protocol::claude_models(&response, current),
+            Err(_) => debug!("Claude control initialization unavailable"),
         }
         Ok(Arc::new(handle))
     }
@@ -668,14 +685,12 @@ impl AgentBackend for ClaudeBackend {
         let handle =
             ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, &req.mcp_servers).await?;
         let session_id = handle.session_id.clone();
-        let effort = handle.effort.lock().await.clone();
-        let ultracode = handle.ultracode.load(Ordering::Relaxed);
+        let options = handle.config_options().await;
         self.sessions
             .lock()
             .await
             .insert(session_id.clone(), handle);
-        Ok(NewSessionResponse::new(SessionId::new(session_id))
-            .config_options(claude_config_options(&effort, ultracode)))
+        Ok(NewSessionResponse::new(SessionId::new(session_id)).config_options(options))
     }
 
     async fn resume_session(
@@ -687,13 +702,12 @@ impl AgentBackend for ClaudeBackend {
         let handle =
             ClaudeSessionHandle::spawn(&self.config, req.cwd.0, Some(id.clone()), &req.mcp_servers)
                 .await?;
-        let effort = handle.effort.lock().await.clone();
-        let ultracode = handle.ultracode.load(Ordering::Relaxed);
+        let options = handle.config_options().await;
         let previous = self.sessions.lock().await.insert(id, handle);
         if let Some(previous) = previous {
             previous.process.shutdown().await;
         }
-        Ok(ResumeSessionResponse::new().config_options(claude_config_options(&effort, ultracode)))
+        Ok(ResumeSessionResponse::new().config_options(options))
     }
 
     async fn close_session(&self, sid: &SessionId) -> acp::Result<()> {
@@ -856,9 +870,7 @@ impl AgentBackend for ClaudeBackend {
             }
         }
 
-        let effort = session.effort.lock().await.clone();
-        let ultracode = session.ultracode.load(Ordering::Relaxed);
-        let options = claude_config_options(&effort, ultracode);
+        let options = session.config_options().await;
         let _ = cx.send_config_options(&SessionId::new(session_id), options.clone());
         Ok(SetSessionConfigOptionResponse::new(options))
     }

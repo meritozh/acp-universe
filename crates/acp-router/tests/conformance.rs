@@ -1041,6 +1041,64 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn claude_model_discovery_preserves_aliases_and_degrades_on_error_or_empty() {
+    let bin = write_executable_script(
+        "mock-claude-discovery",
+        r#"#!/usr/bin/env python3
+import sys, json, os
+case = os.environ["DISCOVERY"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] == "control_request" and msg["request"]["subtype"] == "initialize":
+        models = [dict(value=key,displayName=key.title(),resolvedModel="same") for key in ["default","opus"]]
+        if case == "error":
+            reply = dict(subtype="error",error="unsupported")
+        else:
+            reply = dict(subtype="success",response=dict(models=[] if case == "empty" else models))
+        print(json.dumps(dict(type="control_response",response=dict(reply,request_id=msg["request_id"]))),flush=True)
+"#,
+    );
+    for case in ["default", "custom", "error", "empty"] {
+        let mut base = HarnessConfig::new()
+            .with_binary(&bin)
+            .with_env("DISCOVERY", case);
+        if case == "custom" {
+            base = base.with_model("custom");
+        }
+        let agent = ClaudeAgent::from_harness_config(base);
+        let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
+            .await
+            .unwrap();
+        let new = client
+            .new_session_with_response("/tmp", vec![])
+            .await
+            .unwrap();
+        let options = new.config_options;
+        if matches!(case, "error" | "empty") {
+            assert_eq!(options.len(), 2);
+        } else {
+            assert_eq!(options.len(), 3);
+            assert_eq!(
+                options[0].category,
+                Some(v2::SessionConfigOptionCategory::Model)
+            );
+            let models = check_select(&options[0], "model", case);
+            assert_eq!(models[0].value.0.as_ref(), "default");
+            assert_eq!(models[1].name, "Opus");
+        }
+        check_select(&options[options.len() - 2], "thought_level", "high");
+        assert_eq!(options.last().unwrap().config_id.0.as_ref(), "ultracode");
+        let resumed = client
+            .resume_session(new.session_id, "/tmp", vec![])
+            .await
+            .unwrap();
+        assert_eq!(resumed.config_options, options);
+        client.close().await.unwrap();
+    }
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn claude_adapter_end_to_end_over_mock_stream_json() {
     let script = r#"#!/usr/bin/env python3
 import sys, json

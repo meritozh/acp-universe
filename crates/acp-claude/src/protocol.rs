@@ -6,6 +6,7 @@ use acp_core::schema::{
     SessionConfigOptionCategory, SessionConfigSelectOption, StopReason, ToolCallContent,
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
+use acp_core::session_model::{ModelChoice, include_model, model_config_option};
 use acp_core::{HarnessConfig, PermissionMode, flatten_content_blocks};
 use serde_json::{Map, Value, json};
 
@@ -336,11 +337,47 @@ fn format_tool_title(name: &str, input: Option<&Value>) -> String {
     name.to_owned()
 }
 
+/// Several aliases may resolve to the same model. Only `value` identifies
+/// the choice that Claude accepts in a subsequent `set_model` request.
+pub(crate) fn claude_models(response: &Value, current: &str) -> Vec<ModelChoice> {
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for entry in response["models"].as_array().into_iter().flatten() {
+        let Some(id) = entry["value"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let name = entry["displayName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let description = entry["description"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        models.push(ModelChoice {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description,
+        });
+    }
+    include_model(&mut models, current);
+    models
+}
+
 /// Build standard ACP `SessionConfigOption` list for a Claude Code session:
+/// - `model` when the CLI provided choices at initialization
 /// - `thought_level` (`low` | `medium` | `high` | `xhigh` | `max`)
 /// - `ultracode` (boolean, Claude-only independent toggle for Dynamic Workflows)
 #[must_use]
-pub fn claude_config_options(effort: &str, ultracode: bool) -> Vec<SessionConfigOption> {
+pub fn claude_config_options(
+    effort: &str,
+    ultracode: bool,
+    current_model: &str,
+    models: &[ModelChoice],
+) -> Vec<SessionConfigOption> {
     let effort_choices = vec![
         SessionConfigSelectOption::new("low", "Low"),
         SessionConfigSelectOption::new("medium", "Medium"),
@@ -354,7 +391,11 @@ pub fn claude_config_options(effort: &str, ultracode: bool) -> Vec<SessionConfig
         "high"
     };
 
-    vec![
+    let mut options = Vec::new();
+    if let Some(option) = model_config_option(current_model, models) {
+        options.push(option);
+    }
+    options.extend([
         SessionConfigOption::select(
             "thought_level",
             "Reasoning Effort",
@@ -368,7 +409,8 @@ pub fn claude_config_options(effort: &str, ultracode: bool) -> Vec<SessionConfig
                 "Claude-only toggle enabling Dynamic Workflows (parallel subagent orchestration) independently of effort level"
                     .to_owned(),
             ),
-    ]
+    ]);
+    options
 }
 
 /// Translated representation of a Claude Dynamic Workflow / Task progress event
@@ -687,6 +729,26 @@ impl ClaudeUsage {
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn model_values_keep_distinct_aliases_and_the_custom_launch_id() {
+        let response = json!({"models":[
+            {"value":"default","displayName":"Default","resolvedModel":"claude-full"},
+            {"value":"opus","displayName":"Opus","description":"Large","resolvedModel":"claude-full"},
+            {"value":"claude-full","resolvedModel":"claude-full"},
+            {"value":"opus"}, {"resolvedModel":"ignore"}, {"value":""}
+        ]});
+        let models = claude_models(&response, "custom");
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["default", "opus", "claude-full", "custom"]
+        );
+        assert_eq!(models[1].name, "Opus");
+        assert_eq!(models[1].description.as_deref(), Some("Large"));
+        assert_eq!(models[3].name, "custom");
+        assert!(claude_models(&json!({"models":[]}), "custom").is_empty());
+        assert!(claude_models(&Value::Null, "default").is_empty());
+    }
 
     #[test]
     fn usage_merges_partial_counts_and_resets_for_the_next_message() {
