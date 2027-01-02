@@ -224,7 +224,7 @@ impl V1RemoteBackend {
         self.inner.get().ok_or_else(acp::Error::invalid_request)
     }
 
-    async fn start(&self, _form: bool) -> acp::Result<Upstream> {
+    async fn start(&self, form: bool) -> acp::Result<Upstream> {
         let config = self.bridge.agent_config();
         let observer = self.bridge.observer.clone();
         let (process, stdin, stdout) = ManagedProcess::spawn(
@@ -242,6 +242,7 @@ impl V1RemoteBackend {
 
         let registry_notif = self.registry.clone();
         let registry_perm = self.registry.clone();
+        let registry_form = self.registry.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
         let mut driver = tokio::task::JoinSet::new();
@@ -265,15 +266,29 @@ impl V1RemoteBackend {
                     },
                     acp::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |req: v1::CreateElicitationRequest, responder, cx: V1Handle| {
+                        let registry = registry_form.clone();
+                        cx.spawn(
+                            async move { handle_v1_elicitation(req, responder, &registry).await },
+                        )
+                    },
+                    acp::on_receive_request!(),
+                )
                 .connect_with(agent, move |cx: V1Handle| async move {
                     let init = v1::InitializeRequest::new(acp::schema::ProtocolVersion::V1)
                         .client_capabilities(
-                            v1::ClientCapabilities::new().session(
-                                v1::ClientSessionCapabilities::new().config_options(
-                                    v1::SessionConfigOptionsCapabilities::new()
-                                        .boolean(v1::BooleanConfigOptionCapabilities::new()),
+                            v1::ClientCapabilities::new()
+                                .elicitation(form.then(|| {
+                                    v1::ElicitationCapabilities::new()
+                                        .form(v1::ElicitationFormCapabilities::new())
+                                }))
+                                .session(
+                                    v1::ClientSessionCapabilities::new().config_options(
+                                        v1::SessionConfigOptionsCapabilities::new()
+                                            .boolean(v1::BooleanConfigOptionCapabilities::new()),
+                                    ),
                                 ),
-                            ),
                         )
                         .client_info(v1::Implementation::new(
                             "acp-universe-v1-bridge",
@@ -343,6 +358,62 @@ fn handle_v1_notification(notif: v1::SessionNotification, registry: &Registry) {
     }
 }
 
+fn live_context(registry: &Registry, sid: &str) -> Option<SessionContext> {
+    registry
+        .lock()
+        .expect("registry poisoned")
+        .get(sid)
+        .filter(|s| s.replay.is_none())
+        .map(|s| s.ctx.clone())
+}
+
+async fn handle_v1_elicitation(
+    req: v1::CreateElicitationRequest,
+    responder: V1Responder<v1::CreateElicitationResponse>,
+    registry: &Registry,
+) -> acp::Result<()> {
+    let cancellation = responder.cancellation();
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => None,
+        response = forward_form(req, registry) => response,
+    };
+    responder.respond(
+        response
+            .unwrap_or_else(|| v1::CreateElicitationResponse::new(v1::ElicitationAction::Cancel)),
+    )
+}
+
+async fn forward_form(
+    req: v1::CreateElicitationRequest,
+    registry: &Registry,
+) -> Option<v1::CreateElicitationResponse> {
+    let req: v2::CreateElicitationRequest = convert_json(&req).ok()?;
+    let (v2::ElicitationMode::Form(_), v2::ElicitationScope::Session(scope)) =
+        (&req.mode, req.scope())
+    else {
+        return None;
+    };
+    let ctx = live_context(registry, &scope.session_id.0)?;
+    let response = ctx.create_elicitation(req).await.ok()?;
+    Some(elicitation_response(&response))
+}
+
+fn elicitation_response(response: &v2::CreateElicitationResponse) -> v1::CreateElicitationResponse {
+    // v1 can deserialize an unknown action (including a malformed accept)
+    // as Other. Never forward it as a decision.
+    if let Ok(converted) = convert_json::<_, v1::CreateElicitationResponse>(response)
+        && matches!(
+            converted.action,
+            v1::ElicitationAction::Accept(_)
+                | v1::ElicitationAction::Decline
+                | v1::ElicitationAction::Cancel
+        )
+    {
+        return converted;
+    }
+    v1::CreateElicitationResponse::new(v1::ElicitationAction::Cancel)
+}
+
 async fn handle_v1_permission(
     req: v1::RequestPermissionRequest,
     responder: V1Responder<v1::RequestPermissionResponse>,
@@ -351,13 +422,7 @@ async fn handle_v1_permission(
     let sid = req.session_id.0.to_string();
     let v2_req = permission_req_v1_to_v2(&req)?;
     let v2_resp = {
-        let active = registry
-            .lock()
-            .expect("registry poisoned")
-            .get(&sid)
-            .filter(|s| s.replay.is_none())
-            .map(|s| s.ctx.clone());
-        match active {
+        match live_context(registry, &sid) {
             Some(ctx) => match ctx.request_permission(v2_req).await {
                 Ok(resp) => resp,
                 Err(_) => {
@@ -944,5 +1009,37 @@ fn permission_resp_v2_to_v1(resp: &v2::RequestPermissionResponse) -> v1::Request
             )),
         ),
         _ => v1::RequestPermissionResponse::new(v1::RequestPermissionOutcome::Cancelled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_v2_actions_and_content_cancel_v1_elicitation() {
+        for value in [
+            json!({"action":"_future"}),
+            json!({"action":"accept","content":{"name":{"custom":true}}}),
+        ] {
+            let response: v2::CreateElicitationResponse = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                elicitation_response(&response).action,
+                v1::ElicitationAction::Cancel
+            );
+        }
+    }
+
+    #[test]
+    fn known_form_actions_and_metadata_survive_conversion() {
+        for value in [
+            json!({"action":"accept","content":{"names":["A","B"],"count":2}}),
+            json!({"action":"decline","_meta":{"x":true}}),
+            json!({"action":"cancel"}),
+        ] {
+            let response = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(json!(elicitation_response(&response)), value);
+        }
     }
 }

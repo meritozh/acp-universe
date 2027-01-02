@@ -2244,6 +2244,67 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn native_v1_negotiates_forms_and_forwards_only_live_sessions() {
+    let bin = write_executable_script(
+        "mock-native-forms",
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+for line in sys.stdin:
+    r = json.loads(line)
+    p = r["params"]
+    if r["method"] == "initialize":
+        caps = p["clientCapabilities"]
+        send(id=r["id"], result=dict(protocolVersion=1, agentCapabilities={}))
+    elif r["method"] == "session/new":
+        send(id=r["id"], result=dict(sessionId="s"))
+    elif r["method"] == "session/prompt":
+        enabled = p["prompt"][0]["text"] == "enabled"
+        if enabled:
+            assert caps["elicitation"] == {"form": {}}
+        else:
+            assert "elicitation" not in caps
+        for i, scope in enumerate([{"requestId":7}, {"sessionId":"foreign"}, {"sessionId":"s","toolCallId":"t"}]):
+            send(id=100+i, method="elicitation/create", params=dict(mode="form", message="Name?",
+                requestedSchema={"type":"object","properties":{"name":{"type":"string"}}}, **scope))
+            reply = json.loads(sys.stdin.readline())
+            expected = dict(action="accept", content={"name":"Ada"}) if enabled and i == 2 else dict(action="cancel")
+            assert reply["id"] == 100+i and reply["result"] == expected, reply
+        send(id=r["id"], result=dict(stopReason="end_turn"))
+"#,
+    );
+    for enabled in [false, true] {
+        let agent = acp_router::HarnessRegistry::build(
+            acp_core::HarnessKind::Grok,
+            HarnessConfig::new().with_binary(&bin),
+        );
+        let probe =
+            FormProbe::new([serde_json::json!({"action":"accept","content":{"name":"Ada"}})]);
+        let mut options = ClientOptions::new();
+        if enabled {
+            options = options.with_elicitation_handler(probe.clone());
+        }
+        let word = if enabled { "enabled" } else { "disabled" };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            one_shot_prompt(agent, "/tmp", word, options),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
+        let requests = probe.requests.lock().unwrap();
+        assert_eq!(requests.len(), usize::from(enabled));
+        if enabled {
+            assert_eq!(requests[0]["toolCallId"], "t");
+        }
+    }
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn native_v1_bridge_preserves_sessions_capabilities_and_outcomes() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let bin = write_executable_script("mock-native-v1", include_str!("native_v1.py"));
