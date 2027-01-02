@@ -1618,6 +1618,80 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_switch_from_astra_resets_persistent_to_the_new_model_default() {
+    let bin = write_executable_script(
+        "mock-codex-effort",
+        r#"#!/usr/bin/env python3
+import sys, json
+def send(**msg):
+    print(json.dumps(msg),flush=True)
+def model(name, levels, default):
+    return dict(model=name,defaultReasoningEffort=default,
+                supportedReasoningEfforts=[dict(reasoningEffort=e) for e in levels])
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req["params"]
+    if method == "initialized": continue
+    result = {}
+    if method == "model/list":
+        result = dict(data=[model("gpt-6.3-astra",["high","persistent"],"high"),
+                            model("small",["high","low","medium"],"medium")])
+    elif method == "thread/start":
+        result = dict(thread=dict(id="T"),model="gpt-6.3-astra",approvalPolicy="on-request",
+                      approvalsReviewer="user",sandbox=dict(type="workspaceWrite"))
+    elif method == "turn/start":
+        assert (p["model"],p["effort"]) == ("small","medium")
+        send(id=req["id"],result=dict(turn=dict(id="A")))
+        send(method="turn/completed",params=dict(threadId="T",turn=dict(id="A",status="completed")))
+        continue
+    send(id=req["id"],result=result)
+"#,
+    );
+    let agent = CodexAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+    let (client, mut events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    let sid = client.new_session("/tmp", vec![]).await.unwrap();
+    let persistent = client
+        .set_thought_level(sid.clone(), "persistent")
+        .await
+        .unwrap();
+    check_select(&persistent.config_options[0], "model", "gpt-6.3-astra");
+    check_select(&persistent.config_options[1], "thought_level", "persistent");
+    expect_config_update(&mut events, &sid, &persistent.config_options).await;
+    let switched = client
+        .set_config_option(sid.clone(), "model", "small")
+        .await
+        .unwrap();
+    assert_eq!(switched.config_options.len(), 2);
+    check_select(&switched.config_options[0], "model", "small");
+    let levels = check_select(&switched.config_options[1], "thought_level", "medium");
+    assert_eq!(
+        levels
+            .iter()
+            .map(|e| e.value.0.as_ref())
+            .collect::<Vec<_>>(),
+        ["low", "medium", "high"]
+    );
+    expect_config_update(&mut events, &sid, &switched.config_options).await;
+    assert_eq!(
+        client
+            .set_thought_level(sid.clone(), "persistent")
+            .await
+            .unwrap_err()
+            .code,
+        acp::ErrorCode::INVALID_PARAMS
+    );
+    client.send_prompt_text(sid.clone(), "test").await.unwrap();
+    assert_eq!(
+        terminal_stop(&mut events, &sid).await,
+        Some(v2::StopReason::EndTurn)
+    );
+    client.close().await.unwrap();
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn codex_persistent_mode_resting_wakeup_and_goals_e2e() {
     let script = r#"#!/usr/bin/env python3
 import sys, json, threading, time

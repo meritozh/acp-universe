@@ -195,22 +195,89 @@ pub struct CodexModels {
     reasoning: HashMap<String, ModelReasoning>,
 }
 
+const EFFORTS: &[(&str, &str)] = &[
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra High"),
+    ("persistent", "Persistent (∞ GPT-6.3 Astra)"),
+];
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModelReasoning {
-    pub default_reasoning_effort: Option<String>,
+struct ModelReasoning {
+    default_reasoning_effort: Option<String>,
     #[serde(default)]
-    pub supported_reasoning_efforts: Vec<ReasoningEffort>,
+    supported_reasoning_efforts: Vec<ReasoningEffort>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReasoningEffort {
-    pub reasoning_effort: String,
-    pub description: Option<String>,
+struct ReasoningEffort {
+    reasoning_effort: String,
+    description: Option<String>,
 }
 
 impl CodexModels {
+    fn efforts(&self, model: Option<&str>) -> &[ReasoningEffort] {
+        model
+            .and_then(|id| self.reasoning.get(id))
+            .map(|r| r.supported_reasoning_efforts.as_slice())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn supports_effort(&self, model: Option<&str>, level: &str) -> bool {
+        let efforts = self.efforts(model);
+        EFFORTS.iter().any(|(id, _)| *id == level)
+            && (efforts.is_empty() || efforts.iter().any(|e| e.reasoning_effort == level))
+    }
+
+    pub(crate) fn effort_after_switch<'a>(&'a self, model: &str, current: &'a str) -> &'a str {
+        let Some(reasoning) = self.reasoning.get(model) else {
+            return current;
+        };
+        let efforts = &reasoning.supported_reasoning_efforts;
+        if efforts.is_empty() || self.supports_effort(Some(model), current) {
+            return current;
+        }
+        reasoning
+            .default_reasoning_effort
+            .as_deref()
+            .into_iter()
+            .chain(efforts.iter().map(|e| e.reasoning_effort.as_str()))
+            .find(|level| self.supports_effort(Some(model), level))
+            .unwrap_or("medium")
+    }
+
+    fn effort_options(&self, model: Option<&str>, current: &str) -> Vec<SessionConfigSelectOption> {
+        let mut choices = Vec::new();
+        for &(id, label) in EFFORTS {
+            if id != current && !self.supports_effort(model, id) {
+                continue;
+            }
+            let description = self
+                .efforts(model)
+                .iter()
+                .find(|e| e.reasoning_effort == id)
+                .and_then(|e| e.description.as_deref())
+                .or_else(|| {
+                    (id == "persistent")
+                        .then_some("Autonomous long-running goal loop with resting/wakeup cycles")
+                });
+            choices.push(
+                SessionConfigSelectOption::new(id, label)
+                    .description(description.map(str::to_owned)),
+            );
+        }
+        if !choices
+            .iter()
+            .any(|choice| choice.value.0.as_ref() == current)
+        {
+            choices.push(SessionConfigSelectOption::new(current.to_owned(), current));
+        }
+        choices
+    }
+
     pub(crate) fn add_page(
         &mut self,
         reply: &Value,
@@ -242,7 +309,7 @@ impl CodexModels {
             });
             self.reasoning.insert(
                 id.into(),
-                serde_json::from_value(entry.clone()).unwrap_or_default(),
+                ModelReasoning::deserialize(entry).unwrap_or_default(),
             );
         }
         match &reply["nextCursor"] {
@@ -268,32 +335,15 @@ pub fn codex_config_options(
     if let Some(option) = model.and_then(|id| model_config_option(id, &catalog.choices)) {
         options.push(option);
     }
-    let choices = vec![
-        SessionConfigSelectOption::new("low", "Low"),
-        SessionConfigSelectOption::new("medium", "Medium"),
-        SessionConfigSelectOption::new("high", "High"),
-        SessionConfigSelectOption::new("xhigh", "Extra High"),
-        SessionConfigSelectOption::new("persistent", "Persistent (∞ GPT-6.3 Astra)")
-            .description("Autonomous long-running goal loop with resting/wakeup cycles".to_owned()),
-    ];
-    let current = if matches!(effort, "low" | "medium" | "high" | "xhigh" | "persistent") {
-        effort
-    } else {
-        "high"
-    };
-
     options.push(
         SessionConfigOption::select(
             "thought_level",
             "Reasoning Effort",
-            current.to_owned(),
-            choices,
+            effort.to_owned(),
+            catalog.effort_options(model, effort),
         )
         .category(SessionConfigOptionCategory::ThoughtLevel)
-        .description(
-            "Codex reasoning effort; select `persistent` for GPT-6.3 Astra autonomous long-running mode"
-                .to_owned(),
-        ),
+        .description("Codex reasoning effort".to_owned()),
     );
     options
 }
@@ -389,6 +439,37 @@ pub(crate) fn token_usage(usage: &Value) -> Option<v2::UsageUpdate> {
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn effort_choices_intersect_in_static_order_and_preserve_an_old_value() {
+        let mut models = CodexModels::default();
+        models.add_page(&json!({"data":[
+            {"model":"limited","defaultReasoningEffort":"persistent","supportedReasoningEfforts":[
+                {"reasoningEffort":"max"},{"reasoningEffort":"xhigh"},{"reasoningEffort":"low"}]},
+            {"model":"unknown","supportedReasoningEfforts":[{"reasoningEffort":"other"}]},
+            {"model":"empty","supportedReasoningEfforts":[]}
+        ]}), None).unwrap();
+        let levels = models.effort_options(Some("limited"), "high");
+        assert_eq!(
+            levels
+                .iter()
+                .map(|e| e.value.0.as_ref())
+                .collect::<Vec<_>>(),
+            ["low", "high", "xhigh"]
+        );
+        assert!(!models.supports_effort(Some("limited"), "high"));
+        assert!(!models.supports_effort(Some("limited"), "max"));
+        assert_eq!(models.effort_after_switch("limited", "persistent"), "xhigh");
+        assert_eq!(models.effort_after_switch("limited", "low"), "low");
+        assert_eq!(
+            models.effort_after_switch("unknown", "persistent"),
+            "medium"
+        );
+        for id in ["empty", "unlisted"] {
+            assert_eq!(models.effort_options(Some(id), "low").len(), 5);
+            assert_eq!(models.effort_after_switch(id, "persistent"), "persistent");
+        }
+    }
 
     #[test]
     fn catalog_merges_pages_by_wire_model_and_preserves_reasoning() {

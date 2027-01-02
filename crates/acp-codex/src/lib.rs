@@ -1437,7 +1437,13 @@ impl AgentBackend for CodexBackend {
                     return Err(acp::Error::invalid_params().data("model selection unavailable"));
                 }
                 let model = select_model(&req.value, &session.models.choices)?;
-                session.model = Some(model.id.clone());
+                if session.model.as_deref() != Some(&model.id) {
+                    session.effort = session
+                        .models
+                        .effort_after_switch(&model.id, &session.effort)
+                        .to_owned();
+                    session.model = Some(model.id.clone());
+                }
             }
             "thought_level" => {
                 let SessionConfigOptionValue::Id { value: val } = &req.value else {
@@ -1445,9 +1451,12 @@ impl AgentBackend for CodexBackend {
                         .data("`thought_level` expects a select value id"));
                 };
                 let level = val.0.as_ref();
-                if !matches!(level, "low" | "medium" | "high" | "xhigh" | "persistent") {
+                if !session
+                    .models
+                    .supports_effort(session.model.as_deref(), level)
+                {
                     return Err(acp::Error::invalid_params().data(format!(
-                        "invalid Codex thought_level `{level}`; expected low|medium|high|xhigh|persistent"
+                        "unsupported Codex thought_level `{level}` for this model"
                     )));
                 }
                 session.effort = level.to_owned();
