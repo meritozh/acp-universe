@@ -143,13 +143,15 @@ impl CodexSessionState {
         if let Some(id) = &model {
             include_model(&mut models.choices, id);
         }
+        let initial_effort = base.effort.as_deref().unwrap_or("high");
+        let effort = normalize_effort(&models, model.as_deref(), initial_effort);
         Self {
             autonomous_turn: None,
             cwd,
             permission_mode: base.permission_mode,
             model,
             models,
-            effort: base.effort.clone().unwrap_or_else(|| "high".into()),
+            effort,
             cx,
         }
     }
@@ -157,6 +159,13 @@ impl CodexSessionState {
     fn config_options(&self) -> Vec<v2::SessionConfigOption> {
         codex_config_options(&self.effort, self.model.as_deref(), &self.models)
     }
+}
+
+fn normalize_effort(models: &CodexModels, model: Option<&str>, effort: &str) -> String {
+    model
+        .map(|id| models.effort_after_switch(id, effort))
+        .unwrap_or(effort)
+        .to_owned()
 }
 
 struct AppServerHandle {
@@ -1245,11 +1254,15 @@ impl AgentBackend for CodexBackend {
             models,
         );
         if let Some(previous) = sessions.remove(&thread_id) {
-            session.effort = previous.effort;
             // Keep the original hidden launch model even after switching away.
             if previous.model.is_some() && !previous.models.choices.is_empty() {
                 session.models = previous.models;
             }
+            session.effort = normalize_effort(
+                &session.models,
+                session.model.as_deref(),
+                &previous.effort,
+            );
         }
         let options = session.config_options();
         sessions.insert(thread_id, session);
@@ -1657,6 +1670,37 @@ mod tests {
             json!({
                 "KYANBASU_AGENT_SOCKET": "/private/agent.sock", "KYANBASU_NO_LAUNCH": "1"
             })
+        );
+    }
+
+    #[test]
+    fn initial_and_resumed_effort_clamps_unsupported_persistent_to_model_default() {
+        let mut models = CodexModels::default();
+        models
+            .add_page(
+                &json!({
+                    "data": [{
+                        "model": "gpt-6.2-sol",
+                        "displayName": "GPT-6.2 Sol",
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "medium"},
+                            {"reasoningEffort": "high"}
+                        ]
+                    }],
+                    "nextCursor": null
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            normalize_effort(&models, Some("gpt-6.2-sol"), "persistent"),
+            "medium"
+        );
+        assert_eq!(
+            normalize_effort(&models, Some("gpt-6.2-sol"), "high"),
+            "high"
         );
     }
 }
