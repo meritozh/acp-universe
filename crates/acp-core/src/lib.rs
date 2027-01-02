@@ -20,6 +20,7 @@ pub mod process;
 pub mod proxy;
 pub mod recorder;
 pub mod server;
+pub mod session_model;
 pub mod tracker;
 
 pub use content::flatten_content_blocks;

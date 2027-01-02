@@ -150,6 +150,10 @@ pub(super) fn check_config(reply: &Value, path: &Path) -> Result<(), CoreError> 
     Ok(())
 }
 
+pub(super) fn is_direct_model(entry: &Value, path: &Path) -> bool {
+    entry["multiAgentVersion"] == "disabled" && entry["description"] == marker(path)
+}
+
 impl AppServerHandle {
     pub(super) async fn verify_tools(&self, thread: &str, model: &Value) -> acp::Result<()> {
         let file = self
@@ -161,11 +165,8 @@ impl AppServerHandle {
             .await?;
         if model.as_str().is_none()
             || !models["data"].as_array().is_some_and(|list| {
-                list.iter().any(|m| {
-                    m["model"] == *model
-                        && m["multiAgentVersion"] == "disabled"
-                        && m["description"] == marker(file.path())
-                })
+                list.iter()
+                    .any(|m| m["model"] == *model && is_direct_model(m, file.path()))
             })
         {
             return Err(mismatch("direct model catalog not loaded").into());
@@ -250,6 +251,26 @@ pub(super) async fn interrupt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_only_exposes_direct_models_and_removes_the_private_marker() {
+        let path = Path::new("/tmp/catalog");
+        let mut models = CodexModels::default();
+        models
+            .add_page(
+                &json!({"data":[
+                    {"model":"safe","description":marker(path),"multiAgentVersion":"disabled"},
+                    {"model":"enabled","description":marker(path),"multiAgentVersion":"v2"},
+                    {"model":"foreign","description":"other","multiAgentVersion":"disabled"}
+                ]}),
+                Some(path),
+            )
+            .unwrap();
+        assert_eq!(models.choices.len(), 1);
+        assert_eq!(models.choices[0].id, "safe");
+        assert_eq!(models.choices[0].description, None);
+    }
+
     #[test]
     fn catalog_preserves_model_and_instructions_but_removes_indirect_tools() {
         let mut catalog = json!({"models":[{"slug":"a","base_instructions":"keep","tool_mode":"code_mode_only","experimental_supported_tools":["clock"],"multi_agent_version":"v2"},{"slug":"b"}]});

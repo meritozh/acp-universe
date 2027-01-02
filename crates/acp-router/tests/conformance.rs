@@ -348,7 +348,8 @@ for line in sys.stdin:
     req = json.loads(line)
     if req["method"] == "initialized": continue
     result = {}
-    if req["method"] == "thread/start":
+    if req["method"] == "model/list": result = {"data":[]}
+    elif req["method"] == "thread/start":
         result = {"thread":{"id":"T"}, "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}
         field = req["params"]["cwd"].split("/")[-1]
         if field == "approvalPolicy": result[field] = "never"
@@ -591,6 +592,8 @@ for line in sys.stdin:
     req = json.loads(line)
     if req["method"] == "initialize":
         send(id=req["id"], result={})
+    elif req["method"] == "model/list":
+        send(id=req["id"], result=dict(data=[]))
     elif req["method"] == "thread/start":
         assert req["params"]["approvalsReviewer"] == "user"
         server = req["params"]["config"]["mcp_servers"]["kyanbasu_panel"]
@@ -682,6 +685,8 @@ for line in sys.stdin:
     req = json.loads(line)
     if req["method"] == "initialize":
         send(id=req["id"], result={})
+    elif req["method"] == "model/list":
+        send(id=req["id"], result=dict(data=[]))
     elif req["method"] == "thread/start":
         send(id=req["id"], result={"thread":{"id":"T"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}})
     elif req["method"] == "turn/start":
@@ -723,6 +728,86 @@ for line in sys.stdin:
     let _ = std::fs::remove_dir_all(bin.parent().unwrap());
 }
 
+fn check_select<'a>(
+    option: &'a v2::SessionConfigOption,
+    id: &str,
+    current: &str,
+) -> &'a [v2::SessionConfigSelectOption] {
+    assert_eq!(option.config_id.0.as_ref(), id);
+    let v2::SessionConfigKind::Select(select) = &option.kind else {
+        panic!("missing selector for {id}")
+    };
+    assert_eq!(select.current_value.0.as_ref(), current);
+    let v2::SessionConfigSelectOptions::Ungrouped(items) = &select.options else {
+        panic!("missing choices for {id}")
+    };
+    assert!(items.iter().any(|item| item.value.0.as_ref() == current));
+    items
+}
+
+#[tokio::test]
+async fn codex_retries_failed_discovery_then_caches_all_pages_per_server() {
+    let bin = write_executable_script(
+        "mock-codex-discovery",
+        r#"#!/usr/bin/env python3
+import sys, json
+pages = threads = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params = req["method"], req["params"]
+    if method == "initialized": continue
+    result = {}
+    if method == "model/list":
+        assert params["includeHidden"] is False
+        pages += 1
+        if pages == 1:
+            print(json.dumps(dict(id=req["id"],error=dict(code=-32601,message="unavailable"))),flush=True)
+            continue
+        if pages == 2: result = dict(data=[])
+        elif pages == 3: result = dict(data=[dict(model="small")],nextCursor="next")
+        else:
+            assert pages == 4 and params["cursor"] == "next"
+            result = dict(data=[dict(model="large",displayName="Large")],nextCursor=None)
+    elif method == "thread/start":
+        threads += 1
+        result = dict(thread=dict(id=str(threads)),model="large" if threads != 4 else "custom",
+                      approvalPolicy="on-request",approvalsReviewer="user",sandbox=dict(type="workspaceWrite"))
+    print(json.dumps(dict(id=req["id"],result=result)),flush=True)
+"#,
+    );
+    let agent = CodexAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+    let (client, _events) = UniverseClient::connect(agent, ClientOptions::new())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let response = client
+            .new_session_with_response("/tmp", vec![])
+            .await
+            .unwrap();
+        assert_eq!(response.config_options.len(), 1);
+        check_select(&response.config_options[0], "thought_level", "high");
+    }
+    for current in ["large", "custom", "large"] {
+        let response = client
+            .new_session_with_response("/tmp", vec![])
+            .await
+            .unwrap();
+        let options = response.config_options;
+        assert_eq!(options.len(), 2);
+        assert_eq!(
+            options[0].category,
+            Some(v2::SessionConfigOptionCategory::Model)
+        );
+        let items = check_select(&options[0], "model", current);
+        assert_eq!(items.len(), if current == "custom" { 3 } else { 2 });
+        assert_eq!(items[0].value.0.as_ref(), "small");
+        assert_eq!(items[1].name, "Large");
+        check_select(&options[1], "thought_level", "high");
+    }
+    client.close().await.unwrap();
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn codex_adapter_end_to_end_over_mock_app_server() {
     let script = r#"#!/usr/bin/env python3
@@ -750,6 +835,8 @@ for line in sys.stdin:
         }})
     elif method == "initialized":
         pass
+    elif method == "model/list":
+        send({"id":req_id,"result":{"data":[]}})
     elif method == "thread/start":
         send({"jsonrpc": "2.0", "id": req_id, "result": {
             "thread": {"id": "th_mock_1"},
@@ -1012,6 +1099,8 @@ for line in sys.stdin:
     m, i, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
     if m == "initialize":
         send({"jsonrpc":"2.0","id":i,"result":{"userAgent":"mock","codexHome":"/tmp","platformFamily":"unix","platformOs":"macos"}})
+    elif m == "model/list":
+        send({"id":i,"result":{"data":[]}})
     elif m == "thread/start":
         injected_cmd = p.get("config", {}).get("mcp_servers", {}).get("injected-fs", {}).get("command", "missing")
         send({"jsonrpc":"2.0","id":i,"result":{"thread":{"id":"th_mcp"},"approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/tmp","model":"gpt-5","modelProvider":"openai","sandbox":{"type":"workspaceWrite"}}})
@@ -1421,6 +1510,8 @@ for line in sys.stdin:
     m, i, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
     if m == "initialize":
         send({"jsonrpc":"2.0","id":i,"result":{"userAgent":"mock-codex-astra","codexHome":"/tmp","platformFamily":"unix","platformOs":"macos"}})
+    elif m == "model/list":
+        send({"id":i,"result":{"data":[]}})
     elif m == "thread/start":
         send({"jsonrpc":"2.0","id":i,"result":{"thread":{"id":"th_astra_1"},"approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/tmp","model":"gpt-6.3-astra","modelProvider":"openai","sandbox":{"type":"workspaceWrite"}}})
     elif m == "thread/goal/set":
@@ -1922,6 +2013,8 @@ for line in sys.stdin:
             sessionUpdate="usage_update", used=20, size=100,
             cost=dict(amount=0.5, currency="USD"), _meta={"vendor/test":True})))
         result = dict(stopReason="end_turn")
+    elif m == "model/list":
+        result = dict(data=[])
     elif m == "thread/start":
         result = dict(thread=dict(id="T"), approvalPolicy="on-request",
                       approvalsReviewer="user", sandbox=dict(type="workspaceWrite"))

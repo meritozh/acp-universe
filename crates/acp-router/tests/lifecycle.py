@@ -46,6 +46,8 @@ for line in sys.stdin:
         send(id=req["id"], result=result)
     elif method == "session/new":
         send(id=req["id"], result=dict(sessionId="T"))
+    elif method == "model/list":
+        send(id=req["id"], result=dict(data=[]))
     elif method == "thread/start":
         threads += 1
         thread_id = "U" if threads == 2 else "T"

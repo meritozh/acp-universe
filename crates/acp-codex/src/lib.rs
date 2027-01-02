@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
 
 use acp_core::acp::{self, Client, ConnectTo};
 use acp_core::schema as v2;
@@ -25,6 +26,7 @@ use acp_core::schema::{
     SetSessionConfigOptionResponse, StopReason, ToolCallContent, ToolCallId, ToolCallUpdate,
     ToolKind,
 };
+use acp_core::session_model::include_model;
 use acp_core::{
     AgentBackend, BackendAgent, CoreError, HarnessConfig, HarnessHealth, HarnessKind,
     JsonLinesProcess, PermissionDecision, PermissionMode, SessionContext,
@@ -34,12 +36,12 @@ use acp_core::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OnceCell, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
-    CODEX_PERSISTENT_GOAL_KIND, IncomingRpcMessage, codex_config_options,
+    CODEX_PERSISTENT_GOAL_KIND, CodexModels, IncomingRpcMessage, codex_config_options,
     codex_goal_to_background_work, codex_item_completed_to_update, codex_item_to_tool_call,
     codex_plan_to_acp, content_blocks_to_codex_inputs, permission_mode_to_codex,
 };
@@ -119,13 +121,48 @@ struct CodexSessionState {
     autonomous_turn: Option<String>,
     cwd: PathBuf,
     permission_mode: PermissionMode,
+    model: Option<String>,
+    models: CodexModels,
     effort: String,
     /// Persistent session context retained across Resting/wakeup cycles in GPT-6.3 Astra Persistent Mode.
     cx: SessionContext,
 }
 
+impl CodexSessionState {
+    fn new(
+        base: &HarnessConfig,
+        cwd: PathBuf,
+        cx: SessionContext,
+        reply: &Value,
+        mut models: CodexModels,
+    ) -> Self {
+        let model = reply["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| base.model.clone());
+        if let Some(id) = &model {
+            include_model(&mut models.choices, id);
+        }
+        Self {
+            autonomous_turn: None,
+            cwd,
+            permission_mode: base.permission_mode,
+            model,
+            models,
+            effort: base.effort.clone().unwrap_or_else(|| "high".into()),
+            cx,
+        }
+    }
+
+    fn config_options(&self) -> Vec<v2::SessionConfigOption> {
+        codex_config_options(&self.effort, self.model.as_deref(), &self.models)
+    }
+}
+
 struct AppServerHandle {
     catalog: Option<tempfile::NamedTempFile>,
+    models: OnceCell<CodexModels>,
     new_session_lock: Mutex<()>,
     violated: Arc<AtomicBool>,
     process: Arc<JsonLinesProcess>,
@@ -330,6 +367,7 @@ impl AppServerHandle {
 
         let handle = Arc::new(Self {
             catalog,
+            models: OnceCell::new(),
             violated,
             new_session_lock: Mutex::new(()),
             process,
@@ -432,6 +470,46 @@ impl AppServerHandle {
             return Err(invalid().into());
         }
         Ok(())
+    }
+
+    async fn fetch_models(&self) -> acp::Result<CodexModels> {
+        let mut models = CodexModels::default();
+        let mut params = json!({"includeHidden": false});
+        let strict_path = self.catalog.as_ref().map(|file| file.path());
+        for _ in 0..10 {
+            let page = self.request("model/list", params.clone()).await?;
+            let next = models
+                .add_page(&page, strict_path)
+                .map_err(|reason| acp::Error::internal_error().data(reason))?;
+            let Some(cursor) = next else {
+                return if models.choices.is_empty() {
+                    Err(acp::Error::internal_error().data("empty Codex model catalog"))
+                } else {
+                    Ok(models)
+                };
+            };
+            params["cursor"] = json!(cursor);
+        }
+        Err(acp::Error::internal_error().data("Codex model list exceeded page limit"))
+    }
+
+    async fn session_models(&self) -> CodexModels {
+        let discovery = self.models.get_or_try_init(|| self.fetch_models());
+        match tokio::time::timeout(Duration::from_secs(10), discovery).await {
+            Ok(Ok(models)) => models.clone(),
+            Ok(Err(error)) => {
+                debug!(%error, "Codex model discovery unavailable");
+                CodexModels::default()
+            }
+            Err(_) => {
+                // Dropping the fetch closes the outstanding page's receiver.
+                self.pending_requests.lock().await.retain(
+                    |_, pending| !matches!(pending, PendingRequest::Reply(tx, _) if tx.is_closed()),
+                );
+                debug!("Codex model discovery timed out");
+                CodexModels::default()
+            }
+        }
     }
 
     async fn request(&self, method: &str, params: Value) -> acp::Result<Value> {
@@ -1079,7 +1157,11 @@ impl AgentBackend for CodexBackend {
         } else {
             None
         };
-        let resp = server.request("thread/start", params).await?;
+        let (resp, models) = tokio::join!(
+            server.request("thread/start", params),
+            server.session_models()
+        );
+        let resp = resp?;
         validate_thread_permissions(&resp, self.config.base.permission_mode)?;
         let thread_id = resp
             .pointer("/thread/id")
@@ -1092,30 +1174,17 @@ impl AgentBackend for CodexBackend {
             server.verify_tools(&thread_id, &resp["model"]).await?;
         }
 
-        let initial_effort = self
-            .config
-            .base
-            .effort
-            .clone()
-            .unwrap_or_else(|| "high".to_owned());
+        let session =
+            CodexSessionState::new(&self.config.base, req.cwd.into_inner(), cx, &resp, models);
+        let options = session.config_options();
 
         let mut sessions = server.sessions.lock().await;
         if server.violated.load(Ordering::Acquire) {
             return Err(acp::Error::internal_error().data(strict::FOREIGN));
         }
-        sessions.insert(
-            thread_id.clone(),
-            CodexSessionState {
-                autonomous_turn: None,
-                cwd: req.cwd.into_inner(),
-                permission_mode: self.config.base.permission_mode,
-                effort: initial_effort.clone(),
-                cx,
-            },
-        );
+        sessions.insert(thread_id.clone(), session);
 
-        Ok(NewSessionResponse::new(SessionId::new(thread_id))
-            .config_options(codex_config_options(&initial_effort)))
+        Ok(NewSessionResponse::new(SessionId::new(thread_id)).config_options(options))
     }
 
     async fn resume_session(
@@ -1145,25 +1214,16 @@ impl AgentBackend for CodexBackend {
             params["config"] = json!({ "mcp_servers": mcp_cfg });
         }
 
-        let _ = server.request("thread/resume", params).await?;
-        let initial_effort = self
-            .config
-            .base
-            .effort
-            .clone()
-            .unwrap_or_else(|| "high".to_owned());
-        server.sessions.lock().await.insert(
-            thread_id,
-            CodexSessionState {
-                autonomous_turn: None,
-                cwd: req.cwd.into_inner(),
-                permission_mode: self.config.base.permission_mode,
-                effort: initial_effort.clone(),
-                cx,
-            },
+        let (resp, models) = tokio::join!(
+            server.request("thread/resume", params),
+            server.session_models()
         );
+        let session =
+            CodexSessionState::new(&self.config.base, req.cwd.into_inner(), cx, &resp?, models);
+        let options = session.config_options();
+        server.sessions.lock().await.insert(thread_id, session);
 
-        Ok(ResumeSessionResponse::new().config_options(codex_config_options(&initial_effort)))
+        Ok(ResumeSessionResponse::new().config_options(options))
     }
 
     async fn prompt(&self, req: PromptRequest, cx: SessionContext) -> acp::Result<StopReason> {
@@ -1173,9 +1233,14 @@ impl AgentBackend for CodexBackend {
         let session_meta = server.sessions.lock().await.get_mut(&thread_id).map(|s| {
             // Refresh persistent SessionContext for any future autonomous Persistent Mode wakeups.
             s.cx = cx.clone();
-            (s.cwd.clone(), s.permission_mode, s.effort.clone())
+            (
+                s.cwd.clone(),
+                s.permission_mode,
+                s.effort.clone(),
+                s.model.clone(),
+            )
         });
-        let (cwd, mode, effort) =
+        let (cwd, mode, effort, model) =
             session_meta.ok_or_else(|| CoreError::SessionNotFound(thread_id.clone()))?;
         let (approval_policy, _) = permission_mode_to_codex(mode);
 
@@ -1206,7 +1271,7 @@ impl AgentBackend for CodexBackend {
             "approvalPolicy": approval_policy,
             "effort": effort,
         });
-        if let Some(model) = &self.config.base.model {
+        if let Some(model) = model {
             params["model"] = json!(model);
         }
 
@@ -1350,7 +1415,7 @@ impl AgentBackend for CodexBackend {
                     return Err(CoreError::SessionNotFound(thread_id).into());
                 };
                 session.effort = level.to_owned();
-                let options = codex_config_options(level);
+                let options = session.config_options();
                 drop(sessions);
                 let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
                 Ok(SetSessionConfigOptionResponse::new(options))
@@ -1370,7 +1435,7 @@ impl AgentBackend for CodexBackend {
                     return Err(CoreError::SessionNotFound(thread_id).into());
                 };
                 session.permission_mode = mode;
-                let options = codex_config_options(&session.effort);
+                let options = session.config_options();
                 drop(sessions);
                 let _ = cx.send_config_options(&SessionId::new(thread_id), options.clone());
                 Ok(SetSessionConfigOptionResponse::new(options))

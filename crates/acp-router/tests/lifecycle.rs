@@ -219,6 +219,8 @@ if not {startup}:
         if method in ["session/prompt", "turn/start"] or req.get("type") == "user": break
         if method == "initialize": result = dict(protocolVersion=1, agentCapabilities={{}})
         elif method == "session/new": result = dict(sessionId="T")
+        elif method == "model/list":
+            result = dict(data=[])
         elif method == "thread/start":
             result = dict(thread=dict(id="T"), approvalPolicy="on-request",
                           approvalsReviewer="user", sandbox=dict(type="workspaceWrite"))
