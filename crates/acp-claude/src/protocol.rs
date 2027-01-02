@@ -209,6 +209,172 @@ pub fn build_user_message(blocks: &[ContentBlock]) -> Value {
     })
 }
 
+#[derive(serde::Deserialize, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum QuestionKind {
+    #[default]
+    Choice,
+    Text,
+    Number,
+}
+
+#[derive(serde::Deserialize)]
+struct Choice {
+    label: String,
+    description: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Question {
+    question: String,
+    header: Option<String>,
+    #[serde(default)]
+    kind: QuestionKind,
+    #[serde(default)]
+    multi_select: bool,
+    #[serde(default)]
+    options: Vec<Choice>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    default: Option<f64>,
+}
+
+pub(crate) struct Questions(Vec<Question>);
+
+pub(crate) fn parse_questions(input: &Value) -> Option<Questions> {
+    let questions: Vec<Question> = serde_json::from_value(input.get("questions")?.clone()).ok()?;
+    if questions.is_empty()
+        || questions
+            .iter()
+            .any(|q| q.kind == QuestionKind::Choice && q.options.is_empty())
+    {
+        return None;
+    }
+    Some(Questions(questions))
+}
+
+impl Question {
+    fn property(&self) -> v2::ElicitationPropertySchema {
+        let title = self.header.clone();
+        let description = self.question.clone();
+        match self.kind {
+            QuestionKind::Number => v2::NumberPropertySchema::new()
+                .title(title)
+                .description(description)
+                .minimum(self.minimum)
+                .maximum(self.maximum)
+                .default_value(self.default)
+                .into(),
+            QuestionKind::Text => v2::StringPropertySchema::new()
+                .title(title)
+                .description(description)
+                .into(),
+            QuestionKind::Choice => {
+                let options: Vec<_> = self
+                    .options
+                    .iter()
+                    .map(|option| {
+                        v2::EnumOption::new(&option.label, &option.label)
+                            .description(option.description.clone())
+                    })
+                    .collect();
+                if self.multi_select {
+                    v2::MultiSelectPropertySchema::titled(options)
+                        .title(title)
+                        .description(description)
+                        .into()
+                } else {
+                    v2::StringPropertySchema::new()
+                        .title(title)
+                        .description(description)
+                        .one_of(options)
+                        .into()
+                }
+            }
+        }
+    }
+
+    fn answer(
+        &self,
+        value: Option<&v2::ElicitationContentValue>,
+        other: Option<&v2::ElicitationContentValue>,
+    ) -> Option<String> {
+        use v2::ElicitationContentValue as Field;
+        fn text(value: Option<&Field>) -> Option<&str> {
+            match value {
+                Some(Field::String(s)) if !s.is_empty() => Some(s),
+                _ => None,
+            }
+        }
+        match self.kind {
+            QuestionKind::Text => text(value).map(str::to_owned),
+            QuestionKind::Number => match value? {
+                Field::Number(n) => Some(n.to_string()),
+                Field::Integer(n) => Some(n.to_string()),
+                _ => None,
+            },
+            QuestionKind::Choice if self.multi_select => {
+                let labels = match value {
+                    Some(Field::StringArray(items)) => items.as_slice(),
+                    _ => &[],
+                };
+                let selected: Vec<_> = labels
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .chain(text(other))
+                    .collect();
+                (!selected.is_empty()).then(|| selected.join(", "))
+            }
+            QuestionKind::Choice => text(other).or_else(|| text(value)).map(str::to_owned),
+        }
+    }
+}
+
+impl Questions {
+    pub(crate) fn request(
+        &self,
+        session_id: &str,
+        tool_use_id: &str,
+    ) -> v2::CreateElicitationRequest {
+        let mut schema = v2::ElicitationSchema::new();
+        for (i, q) in self.0.iter().enumerate() {
+            schema = schema.property(format!("q{i}"), q.property(), false);
+            if q.kind == QuestionKind::Choice {
+                schema = schema.property(
+                    format!("q{i}_other"),
+                    v2::StringPropertySchema::new().title("Other"),
+                    false,
+                );
+            }
+        }
+        // Claude allows every question to be skipped.
+        schema.required = Some(Vec::new());
+        let scope =
+            v2::ElicitationSessionScope::new(session_id).tool_call_id(ToolCallId::new(tool_use_id));
+        let message = match self.0.as_slice() {
+            [q] => q.question.clone(),
+            many => format!("Claude asks {} questions", many.len()),
+        };
+        v2::CreateElicitationRequest::new(v2::ElicitationFormMode::new(scope, schema), message)
+    }
+
+    pub(crate) fn answers(&self, accepted: v2::ElicitationAcceptAction) -> Value {
+        let content = accepted.content.unwrap_or_default();
+        let mut answers = Map::new();
+        for (i, q) in self.0.iter().enumerate() {
+            if let Some(answer) = q.answer(
+                content.get(&format!("q{i}")),
+                content.get(&format!("q{i}_other")),
+            ) {
+                answers.insert(q.question.clone(), Value::String(answer));
+            }
+        }
+        Value::Object(answers)
+    }
+}
+
 /// Build a Claude `control_response` allowing a `can_use_tool` request.
 #[must_use]
 pub fn build_allow_control_response(request_id: &str, updated_input: Value) -> Value {
@@ -730,6 +896,82 @@ impl ClaudeUsage {
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    fn sample_questions() -> Questions {
+        parse_questions(&json!({"questions":[
+            {"question":"Color?","header":"Color","options":[{"label":"Red","description":"Warm"}]},
+            {"question":"Parts?","kind":"choice","multiSelect":true,"options":[{"label":"A"},{"label":"B"}]},
+            {"question":"Why?","kind":"text"},
+            {"question":"How many?","kind":"number","minimum":0,"maximum":5,"default":2}
+        ]})).unwrap()
+    }
+
+    #[test]
+    fn question_forms_have_titled_choices_other_fields_and_optional_numbers() {
+        let req = sample_questions().request("session", "tool");
+        let v2::ElicitationMode::Form(form) = req.mode else {
+            panic!()
+        };
+        let schema = form.requested_schema;
+        assert_eq!(
+            schema
+                .properties
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["q0", "q0_other", "q1", "q1_other", "q2", "q3"]
+        );
+        assert_eq!(schema.required, Some(vec![]));
+        let fields = json!(schema.properties);
+        assert_eq!(
+            fields["q0"],
+            json!({"type":"string","title":"Color","description":"Color?","oneOf":[{"const":"Red","title":"Red","description":"Warm"}]})
+        );
+        assert_eq!(fields["q0_other"], json!({"type":"string","title":"Other"}));
+        assert_eq!(fields["q1"]["type"], "array");
+        assert_eq!(
+            fields["q1"]["items"]["anyOf"],
+            json!([{"const":"A","title":"A"},{"const":"B","title":"B"}])
+        );
+        assert_eq!(fields["q2"]["type"], "string");
+        assert_eq!(
+            fields["q3"],
+            json!({"type":"number","minimum":0.0,"maximum":5.0,"default":2.0,"description":"How many?"})
+        );
+    }
+
+    #[test]
+    fn answers_use_question_text_and_omit_skipped_fields() {
+        let qs = sample_questions();
+        let answers = |content: Value| {
+            qs.answers(serde_json::from_value(json!({"content":content})).unwrap())
+        };
+        assert_eq!(
+            answers(json!({"q0":"Red","q1":["A","B"],"q2":"Because","q3":3})),
+            json!({"Color?":"Red","Parts?":"A, B","Why?":"Because","How many?":"3"})
+        );
+        assert_eq!(
+            answers(
+                json!({"q0":"Red","q0_other":"Blue","q1":["A"],"q1_other":"C","q2":"","q3":1.5})
+            ),
+            json!({"Color?":"Blue","Parts?":"A, C","How many?":"1.5"})
+        );
+        assert_eq!(answers(json!({"q1_other":"C"})), json!({"Parts?":"C"}));
+        assert_eq!(answers(json!({"q1":[],"q2_other":"ignored"})), json!({}));
+    }
+
+    #[test]
+    fn malformed_or_unknown_questions_fall_back_as_a_group() {
+        for questions in [
+            json!([]),
+            json!([{"question":"?"}]),
+            json!([{"kind":"text"}]),
+            json!([{"kind":"text","question":"OK?"},{"question":"Unknown?","kind":"date"}]),
+            json!([{"question":"Bad?","options":[{"label":false}]}]),
+        ] {
+            assert!(parse_questions(&json!({"questions":questions})).is_none());
+        }
+    }
 
     #[test]
     fn model_values_keep_distinct_aliases_and_the_custom_launch_id() {

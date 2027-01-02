@@ -452,6 +452,92 @@ impl acp_core::PermissionPolicy for PermissionProbe {
 }
 
 #[tokio::test]
+async fn claude_ask_user_question_answers_or_falls_back_to_permission() {
+    use serde_json::json;
+    let bin = write_executable_script(
+        "mock-claude-questions",
+        r#"#!/usr/bin/env python3
+import sys,json
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+init = json.loads(sys.stdin.readline())
+send(type="control_response",response=dict(subtype="success",request_id=init["request_id"],response=dict(models=[])))
+prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
+tool = dict(questions=[
+    dict(question="Color?",header="Color",options=[dict(label="Red")]),
+    dict(question="Parts?",multiSelect=True,options=[dict(label="A"),dict(label="B")]),
+    dict(question="Why?",kind="text"),
+    dict(question="How many?",kind="number",minimum=0,maximum=5),
+    dict(question="Skipped?",kind="text")],metadata={"source":"fixture"})
+
+def ask(i, data=tool):
+    send(type="control_request",request_id=str(i),request=dict(subtype="can_use_tool",
+         tool_name="AskUserQuestion",tool_use_id="tool-"+str(i),input=data))
+    reply = json.loads(sys.stdin.readline())
+    assert reply["type"] == "control_response" and reply["response"]["request_id"] == str(i)
+    return reply["response"]["response"]
+
+if prompt == "forms":
+    answers = {"Color?":"Blue","Parts?":"A, B, C","Why?":"Reason","How many?":"0"}
+    assert ask(1) == dict(behavior="allow",updatedInput=dict(tool,answers=answers))
+    assert ask(2) == dict(behavior="deny",message="The user declined to answer",interrupt=False)
+    for i in [3,4]:
+        assert ask(i) == dict(behavior="deny",message="Cancelled by ACP client",interrupt=True)
+    unknown = dict(questions=[dict(question="When?",kind="date")])
+    assert ask(5,unknown) == dict(behavior="allow",updatedInput=unknown)
+else:
+    assert ask(1) == dict(behavior="allow",updatedInput=tool)
+send(type="result",subtype="success",is_error=False,stop_reason="end_turn")
+"#,
+    );
+    let probe = FormProbe::new([
+        json!({"action":"accept","content":{
+            "q0":"Red","q0_other":"Blue","q1":["A","B"],"q1_other":"C","q2":"Reason","q3":0
+        }}),
+        json!({"action":"decline"}),
+        json!({"action":"cancel"}),
+        json!({"action":"_future"}),
+    ]);
+    for (prompt, options, permission_id) in [
+        ("default", ClientOptions::new(), "tool-1"),
+        (
+            "forms",
+            ClientOptions::new().with_elicitation_handler(probe.clone()),
+            "tool-5",
+        ),
+    ] {
+        let agent = ClaudeAgent::from_harness_config(HarnessConfig::new().with_binary(&bin));
+        let policy = Arc::new(PermissionProbe::default());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            one_shot_prompt(
+                agent,
+                "/tmp",
+                prompt,
+                options.with_permission_policy(policy.clone()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
+        let seen = policy.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["subject"]["toolCall"]["toolCallId"], permission_id);
+        let forms = probe.requests.lock().unwrap();
+        if prompt == "default" {
+            assert!(forms.is_empty());
+        } else {
+            assert_eq!(forms.len(), 4);
+            assert_eq!(forms[0]["sessionId"], result.session_id.0.as_ref());
+            assert_eq!(forms[0]["toolCallId"], "tool-1");
+            assert_eq!(forms[0]["requestedSchema"]["required"], json!([]));
+        }
+    }
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn claude_stream_routes_permissions_and_only_trusts_structured_server() {
     let bin = write_executable_script(
         "mock-claude-permissions",

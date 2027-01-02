@@ -555,7 +555,7 @@ async fn handle_control_request(
         .get("tool_name")
         .and_then(Value::as_str)
         .unwrap_or("Tool");
-    let tool_input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    let mut tool_input = req.get("input").cloned().unwrap_or_else(|| json!({}));
     let tool_use_id = req
         .get("tool_use_id")
         .and_then(Value::as_str)
@@ -566,6 +566,25 @@ async fn handle_control_request(
         .await
         .as_ref()
         .map(|turn| turn.cx.clone());
+
+    if tool_name == "AskUserQuestion"
+        && let Some(cx) = cx.as_ref().filter(|cx| cx.supports_form_elicitation())
+        && let Some(questions) = protocol::parse_questions(&tool_input)
+    {
+        let form = questions.request(session_id, tool_use_id);
+        let response = match cx.create_elicitation(form).await.map(|r| r.action) {
+            Ok(v2::ElicitationAction::Accept(accepted)) => {
+                tool_input["answers"] = questions.answers(accepted);
+                build_allow_control_response(request_id, tool_input)
+            }
+            Ok(v2::ElicitationAction::Decline) => {
+                build_deny_control_response(request_id, "The user declined to answer", false)
+            }
+            _ => build_deny_control_response(request_id, "Cancelled by ACP client", true),
+        };
+        let _ = process.send_json(&response);
+        return;
+    }
 
     let decision = if let Some(cx) = cx {
         let options = standard_permission_options();
