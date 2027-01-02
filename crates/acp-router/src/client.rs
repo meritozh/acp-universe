@@ -16,12 +16,20 @@ use acp_core::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+/// Answers session-scoped ACP forms. The response future is dropped when
+/// the agent withdraws its question, so handlers should dismiss any pending UI.
+#[async_trait::async_trait]
+pub trait ElicitationHandler: Send + Sync {
+    async fn respond(&self, req: &v2::CreateElicitationRequest) -> v2::CreateElicitationResponse;
+}
+
 /// Options configuring a [`UniverseClient`] connection.
 #[derive(Clone)]
 pub struct ClientOptions {
     pub client_name: String,
     pub client_version: String,
     pub client_capabilities: v2::ClientCapabilities,
+    pub elicitation_handler: Option<Arc<dyn ElicitationHandler>>,
     pub permission_policy: Arc<dyn PermissionPolicy>,
 }
 
@@ -31,6 +39,7 @@ impl Default for ClientOptions {
             client_name: "acp-universe-client".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             client_capabilities: v2::ClientCapabilities::default(),
+            elicitation_handler: None,
             permission_policy: Arc::new(acp_core::AutoApprovePolicy),
         }
     }
@@ -40,6 +49,13 @@ impl ClientOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable elicitation.form for this connection.
+    #[must_use]
+    pub fn with_elicitation_handler(mut self, handler: Arc<dyn ElicitationHandler>) -> Self {
+        self.elicitation_handler = Some(handler);
+        self
     }
 
     #[must_use]
@@ -150,7 +166,12 @@ impl UniverseClient {
         let notif_tracker = tracker.clone();
         let client_name = options.client_name.clone();
         let client_version = options.client_version.clone();
-        let client_caps = options.client_capabilities.clone();
+        let handler = options.elicitation_handler;
+        let mut client_caps = options.client_capabilities;
+        // Only advertise modes this driver can actually answer.
+        client_caps.elicitation = handler.as_ref().map(|_| {
+            v2::ElicitationCapabilities::new().form(v2::ElicitationFormCapabilities::new())
+        });
         let policy = Arc::clone(&options.permission_policy);
         let notif_tx = event_tx.clone();
         let perm_tx = event_tx;
@@ -201,6 +222,28 @@ impl UniverseClient {
                             });
                             let _ = responder.respond(resp);
                             Ok(())
+                        })
+                    },
+                    acp::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: v2::CreateElicitationRequest,
+                                responder: Responder<v2::CreateElicitationResponse>,
+                                cx: ConnectionTo<Agent>| {
+                        let Some(handler) = handler.clone() else {
+                            return responder.respond_with_error(acp::Error::method_not_found());
+                        };
+                        if !matches!(req.mode, v2::ElicitationMode::Form(_)) ||
+                            !matches!(req.scope(), v2::ElicitationScope::Session(_)) {
+                            return responder.respond_with_error(acp::Error::invalid_params());
+                        }
+                        cx.spawn(async move {
+                            let cancellation = responder.cancellation();
+                            tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => responder.respond_with_error(acp::Error::request_cancelled()),
+                                resp = handler.respond(&req) => responder.respond(resp),
+                            }
                         })
                     },
                     acp::on_receive_request!(),

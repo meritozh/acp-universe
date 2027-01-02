@@ -11,5 +11,7 @@ pub use acp_codex::{CodexAgent, CodexBackend, CodexConfig};
 pub use acp_core;
 pub use acp_core::{NativeAcpBridge, SpawnOptions};
 pub use acp_grok::{GrokBridge, GrokConfig, GrokExtensionEvent};
-pub use client::{ClientEvent, ClientOptions, OneShotResult, UniverseClient, one_shot_prompt};
+pub use client::{
+    ClientEvent, ClientOptions, ElicitationHandler, OneShotResult, UniverseClient, one_shot_prompt,
+};
 pub use registry::{HarnessRegistry, MiddlewareOptions, UniverseAgent};

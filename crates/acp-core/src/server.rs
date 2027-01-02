@@ -206,6 +206,25 @@ impl SessionContext {
             .await
     }
 
+    /// Ask a session-scoped form question during a live foreground turn.
+    pub async fn create_elicitation(
+        &self,
+        request: v2::CreateElicitationRequest,
+    ) -> acp::Result<v2::CreateElicitationResponse> {
+        let (v2::ElicitationMode::Form(_), v2::ElicitationScope::Session(scope)) =
+            (&request.mode, request.scope())
+        else {
+            return Err(acp::Error::invalid_params());
+        };
+        if !self.supports_form_elicitation() {
+            return Err(
+                acp::Error::method_not_found().data("client did not advertise elicitation.form")
+            );
+        }
+        self.blocking_request(&scope.session_id.clone(), request)
+            .await
+    }
+
     async fn blocking_request<R: acp::JsonRpcRequest>(
         &self,
         sid: &v2::SessionId,

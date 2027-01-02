@@ -40,6 +40,7 @@ async fn terminal_stop(
 }
 
 struct MockBackend {
+    form_result: std::sync::OnceLock<acp::Result<v2::CreateElicitationResponse>>,
     supports_form: std::sync::OnceLock<bool>,
     cancel_notify: Arc<Notify>,
     was_cancelled: Arc<AtomicBool>,
@@ -48,6 +49,7 @@ struct MockBackend {
 impl MockBackend {
     fn new() -> Self {
         Self {
+            form_result: Default::default(),
             supports_form: Default::default(),
             cancel_notify: Arc::new(Notify::new()),
             was_cancelled: Arc::new(AtomicBool::new(false)),
@@ -101,6 +103,13 @@ impl AgentBackend for MockBackend {
         cx: SessionContext,
     ) -> acp::Result<v2::StopReason> {
         let prompt_text = acp_core::flatten_content_blocks(&req.prompt);
+        if let Some(json) = prompt_text.strip_prefix("ELICIT ") {
+            let form = serde_json::from_str(json).unwrap();
+            self.form_result
+                .set(cx.create_elicitation(form).await)
+                .unwrap();
+            return Ok(v2::StopReason::EndTurn);
+        }
         if prompt_text == "WAIT_CANCEL" {
             self.cancel_notify.notified().await;
             return Ok(v2::StopReason::Cancelled);
@@ -180,6 +189,144 @@ async fn session_context_requires_explicit_form_support() {
             .await
             .unwrap();
         assert_eq!(backend.supports_form.get(), Some(&expected));
+    }
+}
+
+#[derive(Default)]
+struct FormProbe {
+    requests: std::sync::Mutex<Vec<serde_json::Value>>,
+    replies: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+}
+
+impl FormProbe {
+    fn new(replies: impl IntoIterator<Item = serde_json::Value>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into_iter().collect()),
+            ..Self::default()
+        })
+    }
+}
+
+#[async_trait]
+impl acp_router::ElicitationHandler for FormProbe {
+    async fn respond(&self, req: &v2::CreateElicitationRequest) -> v2::CreateElicitationResponse {
+        self.requests.lock().unwrap().push(serde_json::json!(req));
+        serde_json::from_value(
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected form"),
+        )
+        .unwrap()
+    }
+}
+
+fn mock_form() -> serde_json::Value {
+    serde_json::json!({"mode":"form","sessionId":"mock-sess-1","message":"Name?",
+        "requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}})
+}
+
+#[tokio::test]
+async fn form_actions_round_trip_through_foreground_state() {
+    use serde_json::json;
+    for reply in [
+        json!({"action":"accept","content":{"name":"Ada"}}),
+        json!({"action":"decline"}),
+        json!({"action":"cancel"}),
+    ] {
+        let backend = Arc::new(MockBackend::new());
+        let probe = FormProbe::new([reply.clone()]);
+        let (client, mut events) = UniverseClient::connect(
+            BackendAgent::from_arc(backend.clone()),
+            ClientOptions::new().with_elicitation_handler(probe.clone()),
+        )
+        .await
+        .unwrap();
+        let sid = client.new_session("/tmp", vec![]).await.unwrap();
+        client
+            .send_prompt_text(sid, format!("ELICIT {}", mock_form()))
+            .await
+            .unwrap();
+        let mut states = vec![];
+        while let Some(event) = events.recv().await {
+            if let ClientEvent::StateChanged { snapshot, .. } = event {
+                let done = snapshot.is_idle() && !states.is_empty();
+                if !snapshot.is_idle() || done {
+                    states.push(snapshot.foreground);
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            states,
+            [
+                ForegroundState::Running,
+                ForegroundState::RequiresAction,
+                ForegroundState::Running,
+                ForegroundState::Idle
+            ]
+        );
+        assert_eq!(probe.requests.lock().unwrap()[0]["message"], "Name?");
+        assert_eq!(
+            json!(backend.form_result.get().unwrap().as_ref().unwrap()),
+            reply
+        );
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unsupported_or_invalid_elicitations_do_not_reach_the_wire() {
+    use serde_json::json;
+    let mut request_scoped = mock_form();
+    request_scoped.as_object_mut().unwrap().remove("sessionId");
+    request_scoped["requestId"] = json!(7);
+    for (req, code) in [
+        (mock_form(), acp::ErrorCode::METHOD_NOT_FOUND),
+        (request_scoped, acp::ErrorCode::INVALID_PARAMS),
+        (
+            json!({"mode":"url","sessionId":"mock-sess-1","message":"Go","url":"https://example.com","elicitationId":"e"}),
+            acp::ErrorCode::INVALID_PARAMS,
+        ),
+        (
+            json!({"mode":"_future","sessionId":"mock-sess-1","message":"?"}),
+            acp::ErrorCode::INVALID_PARAMS,
+        ),
+    ] {
+        let backend = Arc::new(MockBackend::new());
+        let sink = Arc::new(MemoryTrafficSink::new());
+        let caps = v2::ClientCapabilities::new().elicitation(
+            v2::ElicitationCapabilities::new().form(v2::ElicitationFormCapabilities::new()),
+        );
+        one_shot_prompt(
+            RecordingAgent::new(BackendAgent::from_arc(backend.clone()), sink.clone()),
+            "/tmp",
+            format!("ELICIT {req}"),
+            ClientOptions::new().with_client_capabilities(caps),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backend.supports_form.get(), Some(&false));
+        assert_eq!(
+            backend
+                .form_result
+                .get()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .code,
+            code
+        );
+        assert!(
+            !sink
+                .snapshot()
+                .iter()
+                .any(|r| r.message["method"] == "elicitation/create"
+                    || r.message["params"]["update"]["state"] == "requires_action")
+        );
     }
 }
 
