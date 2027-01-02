@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use acp_core::acp::{self, Client, ConnectTo};
 use acp_core::schema as v2;
@@ -88,11 +89,48 @@ struct ActiveTurnState {
     cancelled: Arc<AtomicBool>,
 }
 
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCONNECTED: &str = "claude process disconnected";
+type ControlResult = Result<Value, String>;
+type ControlWaiters = std::sync::Mutex<HashMap<String, oneshot::Sender<ControlResult>>>;
+
+// Remove unanswered requests even when a caller drops the control future.
+struct PendingControl<'a> {
+    id: String,
+    waiters: &'a ControlWaiters,
+}
+
+impl Drop for PendingControl<'_> {
+    fn drop(&mut self) {
+        self.waiters.lock().unwrap().remove(&self.id);
+    }
+}
+
+fn dispatch_control_response(waiters: &ControlWaiters, response: &Value) {
+    let Some(id) = response["request_id"].as_str() else {
+        return;
+    };
+    let Some(tx) = waiters.lock().unwrap().remove(id) else {
+        // Late responses and fire-and-forget requests have no waiter.
+        return;
+    };
+    let outcome = match response["subtype"].as_str() {
+        Some("success") => Ok(response["response"].clone()),
+        Some("error") => Err(response["error"]
+            .as_str()
+            .unwrap_or("Claude control request failed")
+            .into()),
+        _ => Err("invalid Claude control response".into()),
+    };
+    let _ = tx.send(outcome);
+}
+
 struct ClaudeSessionHandle {
     session_id: String,
     process: Arc<JsonLinesProcess>,
     _dispatcher: JoinSet<()>,
     active_turn: Arc<Mutex<Option<ActiveTurnState>>>,
+    pending_controls: Arc<ControlWaiters>,
     effort: Arc<Mutex<String>>,
     ultracode: Arc<AtomicBool>,
     /// Child subagent/task IDs announced by Dynamic Workflows so standard
@@ -101,7 +139,27 @@ struct ClaudeSessionHandle {
 }
 
 impl ClaudeSessionHandle {
-    fn spawn(
+    async fn control(&self, request: Value, timeout: Duration) -> ControlResult {
+        let pending = PendingControl {
+            id: Uuid::new_v4().to_string(),
+            waiters: &self.pending_controls,
+        };
+        let (tx, rx) = oneshot::channel();
+        pending
+            .waiters
+            .lock()
+            .unwrap()
+            .insert(pending.id.clone(), tx);
+        self.process
+            .send_json(&build_control_request(&pending.id, request))
+            .map_err(|_| DISCONNECTED.to_owned())?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| "Claude control request timed out".to_owned())?
+            .map_err(|_| DISCONNECTED.to_owned())?
+    }
+
+    async fn spawn(
         config: &ClaudeConfig,
         cwd: PathBuf,
         resume_id: Option<String>,
@@ -137,6 +195,8 @@ impl ClaudeSessionHandle {
         let process = Arc::new(process);
         let active_turn: Arc<Mutex<Option<ActiveTurnState>>> = Arc::new(Mutex::new(None));
         let subagent_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let pending_controls = Arc::new(ControlWaiters::default());
+        let disp_controls = Arc::clone(&pending_controls);
 
         let disp_process = Arc::clone(&process);
         let disp_turn = Arc::clone(&active_turn);
@@ -195,6 +255,9 @@ impl ClaudeSessionHandle {
                     "user" => {
                         handle_user_tool_results(&disp_session_id, &event, &disp_turn).await;
                     }
+                    "control_response" => {
+                        dispatch_control_response(&disp_controls, &event["response"]);
+                    }
                     "control_request" => {
                         let proc_ref = Arc::clone(&disp_process);
                         let turn_ref = Arc::clone(&disp_turn);
@@ -230,6 +293,9 @@ impl ClaudeSessionHandle {
             }
 
             // The process has latched EOF before we drain the active turn.
+            for (_, tx) in disp_controls.lock().unwrap().drain() {
+                let _ = tx.send(Err(DISCONNECTED.to_owned()));
+            }
             if let Some(mut turn) = disp_turn.lock().await.take()
                 && let Some(tx) = turn.completion_tx.take()
             {
@@ -245,15 +311,25 @@ impl ClaudeSessionHandle {
             .clone()
             .unwrap_or_else(|| "high".to_owned());
 
-        Ok(Arc::new(Self {
+        let handle = Self {
             session_id,
             process,
             _dispatcher: dispatcher,
             active_turn,
+            pending_controls,
             effort: Arc::new(Mutex::new(initial_effort)),
             ultracode: Arc::new(AtomicBool::new(config.ultracode)),
             subagent_ids,
-        }))
+        };
+        // Older Claude versions may not support the optional control handshake.
+        if handle
+            .control(json!({"subtype":"initialize"}), CONTROL_TIMEOUT)
+            .await
+            .is_err()
+        {
+            debug!("Claude control initialization unavailable");
+        }
+        Ok(Arc::new(handle))
     }
 }
 
@@ -589,7 +665,8 @@ impl AgentBackend for ClaudeBackend {
         req: NewSessionRequest,
         _cx: SessionContext,
     ) -> acp::Result<NewSessionResponse> {
-        let handle = ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, &req.mcp_servers)?;
+        let handle =
+            ClaudeSessionHandle::spawn(&self.config, req.cwd.0, None, &req.mcp_servers).await?;
         let session_id = handle.session_id.clone();
         let effort = handle.effort.lock().await.clone();
         let ultracode = handle.ultracode.load(Ordering::Relaxed);
@@ -607,12 +684,9 @@ impl AgentBackend for ClaudeBackend {
         _cx: SessionContext,
     ) -> acp::Result<ResumeSessionResponse> {
         let id = req.session_id.0.to_string();
-        let handle = ClaudeSessionHandle::spawn(
-            &self.config,
-            req.cwd.0,
-            Some(id.clone()),
-            &req.mcp_servers,
-        )?;
+        let handle =
+            ClaudeSessionHandle::spawn(&self.config, req.cwd.0, Some(id.clone()), &req.mcp_servers)
+                .await?;
         let effort = handle.effort.lock().await.clone();
         let ultracode = handle.ultracode.load(Ordering::Relaxed);
         let previous = self.sessions.lock().await.insert(id, handle);
@@ -871,5 +945,60 @@ impl ConnectTo<Client> for ClaudeAgent {
         BackendAgent::new(ClaudeBackend::new(self.config))
             .connect_to(client)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn controls_correlate_reordered_replies_and_release_waiters_on_timeout_and_eof() {
+        let script = r#"
+import sys, json
+def respond(req, subtype="success", **fields):
+    print(json.dumps(dict(type="control_response",response=dict(
+        request_id=req["request_id"],subtype=subtype,**fields))),flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req["request"]["subtype"]
+    if kind == "initialize": respond(req, response=dict(models=[]))
+    elif kind == "first": first = req
+    elif kind == "second":
+        respond(req, "error", error="rejected")
+        respond(first, response=dict(ok=True))
+    elif kind == "ignore": ignored = req
+    elif kind == "after":
+        respond(ignored, response=dict(late=True))
+        respond(req, response=dict(after=True))
+    elif kind == "exit": sys.exit(0)
+"#;
+        let config = HarnessConfig::new()
+            .with_binary("/unused")
+            .with_command_wrapper(["python3", "-c", script]);
+        let session = ClaudeSessionHandle::spawn(&config.into(), std::env::temp_dir(), None, &[])
+            .await
+            .unwrap();
+        let send = |kind: &str| session.control(json!({"subtype":kind}), CONTROL_TIMEOUT);
+        let (first, second) = tokio::join!(biased; send("first"), send("second"));
+        assert_eq!(first.unwrap(), json!({"ok":true}));
+        assert_eq!(second.unwrap_err(), "rejected");
+        let error = session
+            .control(json!({"subtype":"ignore"}), Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(session.pending_controls.lock().unwrap().is_empty());
+        assert_eq!(send("after").await.unwrap(), json!({"after":true}));
+        let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; send("first"), send("exit"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap_err(), DISCONNECTED);
+        assert_eq!(b.unwrap_err(), DISCONNECTED);
+        assert_eq!(send("after").await.unwrap_err(), DISCONNECTED);
+        assert!(session.pending_controls.lock().unwrap().is_empty());
+        session.process.shutdown().await;
     }
 }

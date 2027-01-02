@@ -10,6 +10,9 @@ fn run_distinguishes_acceptance_from_successful_completion() {
     fs::write(
         &mock,
         r#"#!/bin/sh
+read -r init || exit 1
+id=$(printf '%s' "$init" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[]}}}\n' "$id"
 read -r input
 case "$input" in
     *failure*) echo '{"type":"result","subtype":"error_during_execution","is_error":true}' ;;

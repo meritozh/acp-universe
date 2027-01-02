@@ -218,6 +218,10 @@ if not {startup}:
         method = req.get("method")
         if method in ["session/prompt", "turn/start"] or req.get("type") == "user": break
         if method == "initialize": result = dict(protocolVersion=1, agentCapabilities={{}})
+        elif req.get("type") == "control_request" and req["request"]["subtype"] == "initialize":
+            print(json.dumps(dict(type="control_response", response=dict(subtype="success",
+                  request_id=req["request_id"], response=dict(models=[])))), flush=True)
+            continue
         elif method == "session/new": result = dict(sessionId="T")
         elif method == "model/list":
             result = dict(data=[])

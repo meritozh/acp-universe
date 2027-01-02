@@ -44,6 +44,9 @@ for line in sys.stdin:
             time.sleep(30)
         result = {} if codex else dict(protocolVersion=1, agentCapabilities={})
         send(id=req["id"], result=result)
+    elif req.get("type") == "control_request" and req["request"]["subtype"] == "initialize":
+        send(type="control_response", response=dict(subtype="success", request_id=req["request_id"],
+                                                   response=dict(models=[])))
     elif method == "session/new":
         send(id=req["id"], result=dict(sessionId="T"))
     elif method == "model/list":

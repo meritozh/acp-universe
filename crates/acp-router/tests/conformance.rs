@@ -275,6 +275,10 @@ import sys, json
 for flag, value in [("--permission-prompts", "host"), ("--permission-prompt-tool", "stdio"), ("--permission-mode", "manual")]:
     assert sys.argv.count(flag) == 1 and sys.argv[sys.argv.index(flag)+1] == value
 assert "--dangerously-skip-permissions" not in sys.argv
+init = json.loads(sys.stdin.readline())
+assert init["type"] == "control_request" and init["request"]["subtype"] == "initialize"
+print(json.dumps(dict(type="control_response",response=dict(subtype="success",
+      request_id=init["request_id"],response=dict(models=[])))),flush=True)
 assert json.loads(sys.stdin.readline())["type"] == "user"
 server = {"name": "kyanbasu_panel", "source": "dynamic"}
 ping = {"subtype":"can_use_tool", "tool_name":"mcp__kyanbasu_panel__ping", "input":{"tag":"test"}}
@@ -1052,7 +1056,10 @@ for line in sys.stdin:
     if not line:
         continue
     msg = json.loads(line)
-    if msg.get("type") == "user":
+    if msg.get("type") == "control_request" and msg["request"]["subtype"] == "initialize":
+        send(dict(type="control_response",response=dict(subtype="success",
+                  request_id=msg["request_id"],response=dict(models=[]))))
+    elif msg.get("type") == "user":
         send({"type": "stream_event", "event": {
             "type": "content_block_delta",
             "delta": {"type": "thinking_delta", "thinking": "pondering..."}
@@ -1263,7 +1270,10 @@ send({"type":"system","subtype":"init","session_id":"claude-mcp-sid"})
 for line in sys.stdin:
     if not line.strip(): continue
     msg = json.loads(line)
-    if msg.get("type") == "user":
+    if msg.get("type") == "control_request" and msg["request"]["subtype"] == "initialize":
+        send(dict(type="control_response",response=dict(subtype="success",
+                  request_id=msg["request_id"],response=dict(models=[]))))
+    elif msg.get("type") == "user":
         send({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":f"claude-mcp:{mcp_cmd}"}}})
         send({"type":"result","subtype":"success","is_error":False,"stop_reason":"end_turn"})
 "#;
@@ -1463,7 +1473,10 @@ for line in sys.stdin:
     if t == "control_request":
         req = msg.get("request", {})
         sub = req.get("subtype")
-        if sub == "set_ultracode":
+        if sub == "initialize":
+            send(dict(type="control_response",response=dict(subtype="success",
+                      request_id=msg["request_id"],response=dict(models=[]))))
+        elif sub == "set_ultracode":
             ultracode = bool(req.get("enabled", False))
         elif sub == "set_effort":
             effort = req.get("effort", effort)
@@ -2226,6 +2239,9 @@ for line in sys.stdin:
              tokenUsage=dict(last=dict(totalTokens=20),total=dict(totalTokens=130),modelContextWindow=100)))
         send(method="turn/completed", params=dict(threadId="T",
              turn=dict(id="A",status="completed",usage=dict(inputTokens=18,outputTokens=5))))
+        continue
+    elif req.get("type") == "control_request" and req["request"]["subtype"] == "initialize":
+        send(type="control_response",response=dict(subtype="success",request_id=req["request_id"],response=dict(models=[])))
         continue
     elif req.get("type") == "user":
         send(type="stream_event",event=dict(type="message_start",message=dict(model="m",

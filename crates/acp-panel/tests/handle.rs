@@ -352,6 +352,9 @@ fn sdk_reaps_cli_on_switch() {
     fs::write(
         &cli,
         r#"#!/bin/sh
+read -r init || exit 1
+id=$(printf '%s' "$init" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[]}}}\n' "$id"
 read -r prompt || exit 1
 printf %s "$$" > "$HOME/cli.pid"
 echo '{"type":"result","subtype":"success","is_error":false}'
