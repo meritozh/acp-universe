@@ -435,6 +435,108 @@ pub(crate) fn token_usage(usage: &Value) -> Option<v2::UsageUpdate> {
     Some(update)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UserInput {
+    thread_id: String,
+    item_id: String,
+    questions: Vec<InputQuestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputQuestion {
+    id: String,
+    header: String,
+    question: String,
+    #[serde(default)]
+    is_secret: bool,
+    #[serde(default)]
+    is_other: bool,
+    options: Option<Vec<InputOption>>,
+}
+
+#[derive(Deserialize)]
+struct InputOption {
+    label: String,
+    description: Option<String>,
+}
+
+impl UserInput {
+    pub(crate) fn parse(params: &Value) -> Option<Self> {
+        let input: Self = serde_json::from_value(params.clone()).ok()?;
+        // ACP forms have no secret field hint. Recording middleware can persist replies.
+        if input.questions.is_empty() || input.questions.iter().any(|q| q.is_secret) {
+            return None;
+        }
+        Some(input)
+    }
+
+    pub(crate) fn request(&self) -> v2::CreateElicitationRequest {
+        let message = match self.questions.as_slice() {
+            [q] => q.question.clone(),
+            many => format!("Codex asks {} questions", many.len()),
+        };
+        let mut schema = v2::ElicitationSchema::new();
+        for (i, q) in self.questions.iter().enumerate() {
+            let mut field = v2::StringPropertySchema::new()
+                .title(q.header.clone())
+                .description(q.question.clone());
+            let choices = q.options.as_ref().filter(|opts| !opts.is_empty());
+            if let Some(choices) = choices {
+                let options: Vec<_> = choices
+                    .iter()
+                    .map(|option| {
+                        v2::EnumOption::new(&option.label, &option.label)
+                            .description(option.description.clone())
+                    })
+                    .collect();
+                field = field.one_of(options);
+            }
+            schema = schema.property(format!("q{i}"), field, choices.is_some() && !q.is_other);
+            if q.is_other {
+                schema = schema.property(
+                    format!("q{i}_other"),
+                    v2::StringPropertySchema::new().title("Other"),
+                    false,
+                );
+            }
+        }
+        let scope = v2::ElicitationSessionScope::new(self.thread_id.clone());
+        v2::CreateElicitationRequest::new(v2::ElicitationFormMode::new(scope, schema), message)
+            .meta(v2::Meta::from_iter([(
+                "acpUniverse".into(),
+                json!({
+                    "source":"codex_request_user_input","itemId":self.item_id
+                }),
+            )]))
+    }
+
+    pub(crate) fn answers(&self, response: Option<v2::CreateElicitationResponse>) -> Value {
+        let Some(v2::ElicitationAction::Accept(accepted)) = response.map(|r| r.action) else {
+            return json!({"answers":{}});
+        };
+        let content = accepted.content.unwrap_or_default();
+        let mut answers = serde_json::Map::new();
+        for (i, q) in self.questions.iter().enumerate() {
+            let keys = [
+                Some(format!("q{i}")),
+                q.is_other.then(|| format!("q{i}_other")),
+            ];
+            let values: Vec<_> = keys
+                .iter()
+                .flatten()
+                .filter_map(|key| match content.get(key) {
+                    Some(v2::ElicitationContentValue::String(s)) if !s.is_empty() => Some(s),
+                    _ => None,
+                })
+                .collect();
+            answers.insert(q.id.clone(), json!({"answers":values}));
+        }
+        json!({"answers":answers})
+    }
+}
+
 /// MCP legacy titled enums use parallel lists. Preserve each value/title
 /// pair in ACP without silently truncating inconsistent lists.
 pub(crate) fn mcp_form_schema(mut value: Value) -> Option<v2::ElicitationSchema> {
@@ -465,6 +567,48 @@ pub(crate) fn mcp_form_schema(mut value: Value) -> Option<v2::ElicitationSchema>
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn user_input_preserves_order_and_maps_only_offered_fields() {
+        let mut params = json!({"threadId":"t","itemId":"i","questions":[
+            {"id":"pick","header":"Pick","question":"Color?","options":[{"label":"Red","description":"warm"}]},
+            {"id":"alt","header":"Alt","question":"Plan?","isOther":true,"options":[{"label":"A"}]},
+            {"id":"notes","header":"Extra","question":"Notes?","options":null}
+        ]});
+        let input = UserInput::parse(&params).unwrap();
+        let req = input.request();
+        let v2::ElicitationMode::Form(form) = req.mode else {
+            panic!()
+        };
+        assert_eq!(
+            form.requested_schema
+                .properties
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["q0", "q1", "q1_other", "q2"]
+        );
+        assert_eq!(form.requested_schema.required.unwrap(), ["q0"]);
+        assert_eq!(
+            input.answers(Some(
+                serde_json::from_value(json!({"action":"accept","content":{
+                    "q0":"Red","q0_other":"ignored","q1":"A","q1_other":"B","q2":""
+                }}))
+                .unwrap()
+            )),
+            json!({"answers":{"pick":{"answers":["Red"]},"alt":{"answers":["A","B"]},"notes":{"answers":[]}}})
+        );
+        assert_eq!(input.answers(None), json!({"answers":{}}));
+        params["questions"][1]["isSecret"] = json!(true);
+        assert!(UserInput::parse(&params).is_none());
+        params["questions"].as_array_mut().unwrap().truncate(1);
+        assert_eq!(
+            UserInput::parse(&params).unwrap().request().message,
+            "Color?"
+        );
+        params["questions"] = json!([]);
+        assert!(UserInput::parse(&params).is_none());
+    }
 
     #[test]
     fn normalize_mcp_titled_enums_and_drop_schema_uri() {

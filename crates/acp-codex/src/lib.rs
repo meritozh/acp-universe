@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OnceCell, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
@@ -168,6 +168,45 @@ fn normalize_effort(models: &CodexModels, model: Option<&str>, effort: &str) -> 
         .to_owned()
 }
 
+// Codex request ids can be numbers or strings. Include the thread so that
+// a resolution for another session cannot withdraw this interaction.
+type ServerRequestKey = (String, Value);
+
+#[derive(Default)]
+struct ServerRequests {
+    tasks: JoinSet<(ServerRequestKey, Value)>,
+    pending: HashMap<ServerRequestKey, AbortHandle>,
+}
+
+impl ServerRequests {
+    fn spawn(&mut self, key: ServerRequestKey, task: impl Future<Output = Value> + Send + 'static) {
+        let response_key = key.clone();
+        let handle = self.tasks.spawn(async move { (response_key, task.await) });
+        if let Some(previous) = self.pending.insert(key, handle) {
+            previous.abort();
+        }
+    }
+
+    fn resolve(&mut self, params: &Value) {
+        if let (Some(thread), Some(id)) = (params["threadId"].as_str(), params.get("requestId"))
+            && let Some(handle) = self.pending.remove(&(thread.to_owned(), id.clone()))
+        {
+            handle.abort();
+        }
+    }
+
+    // Only the dispatcher writes replies. A withdrawn task may have already
+    // finished, or its request id may have been reused before we join it.
+    async fn next_reply(&mut self) -> Option<Value> {
+        let (id, (key, reply)) = self.tasks.join_next_with_id().await?.ok()?;
+        if self.pending.get(&key)?.id() != id {
+            return None;
+        }
+        self.pending.remove(&key);
+        Some(reply)
+    }
+}
+
 struct AppServerHandle {
     catalog: Option<tempfile::NamedTempFile>,
     models: OnceCell<CodexModels>,
@@ -228,13 +267,22 @@ impl AppServerHandle {
         let disp_pending = Arc::clone(&pending_requests);
         let disp_turns = Arc::clone(&active_turns);
         let disp_sessions = Arc::clone(&sessions);
-        // Dropping the handle aborts the dispatcher and its permission tasks,
+        // Dropping the handle aborts the dispatcher and its server-request tasks,
         // including cancellation before the handle is registered.
         let mut dispatcher = JoinSet::new();
         dispatcher.spawn(async move {
-            let mut permissions = JoinSet::new();
+            let mut requests = ServerRequests::default();
             let mut owner: Option<String> = None;
-            while let Some(line) = stdout_rx.recv().await {
+            loop {
+                let line = tokio::select! {
+                    line = stdout_rx.recv() => match line { Some(line) => line, None => break },
+                    reply = requests.next_reply(), if !requests.tasks.is_empty() => {
+                        if let Some(reply) = reply {
+                            let _ = disp_process.send_json(&reply);
+                        }
+                        continue;
+                    }
+                };
                 let msg: IncomingRpcMessage = match serde_json::from_str(&line) {
                     Ok(m) => m,
                     Err(_) => {
@@ -249,7 +297,7 @@ impl AppServerHandle {
                     && let Some(other) = strict::foreign_thread(params, owner.as_deref())
                 {
                     violation.store(true, Ordering::Release);
-                    permissions.abort_all();
+                    requests.tasks.abort_all();
                     strict::interrupt(&disp_process, &mut stdout_rx, other, params).await;
                     // A violation between prompts has no request to fail. Notify
                     // the ACP session even when the foreground turn is idle.
@@ -310,6 +358,10 @@ impl AppServerHandle {
                     // Server notification (streaming deltas, item updates, goals, autonomous wakeups)
                     (None, Some(method)) => {
                         let params = msg.params.unwrap_or(Value::Null);
+                        if method == "serverRequest/resolved" {
+                            requests.resolve(&params);
+                            continue;
+                        }
                         handle_server_notification(
                             &method,
                             &params,
@@ -334,20 +386,21 @@ impl AppServerHandle {
                         {
                             params["changes"] = changes.clone();
                         }
-                        let proc_ref = Arc::clone(&disp_process);
                         let turns_ref = Arc::clone(&disp_turns);
                         let sessions_ref = Arc::clone(&disp_sessions);
-                        while permissions.try_join_next().is_some() {}
-                        permissions.spawn(async move {
+                        let key = (
+                            params["threadId"].as_str().unwrap_or_default().to_owned(),
+                            req_id.clone(),
+                        );
+                        requests.spawn(key, async move {
                             handle_server_request(
                                 req_id,
                                 &method,
                                 &params,
-                                &proc_ref,
                                 &turns_ref,
                                 &sessions_ref,
                             )
-                            .await;
+                            .await
                         });
                     }
                     (None, None) => {}
@@ -890,10 +943,9 @@ async fn handle_server_request(
     req_id: Value,
     method: &str,
     params: &Value,
-    process: &Arc<JsonLinesProcess>,
     active_turns: &Arc<Mutex<HashMap<String, ActiveTurn>>>,
     sessions: &Arc<Mutex<HashMap<String, CodexSessionState>>>,
-) {
+) -> Value {
     let thread_id = params
         .get("threadId")
         .and_then(Value::as_str)
@@ -905,6 +957,15 @@ async fn handle_server_request(
         "mcpServer/elicitation/request" => mcp_elicitation(&req_id, params, active_turns, sessions)
             .await
             .unwrap_or_else(|| json!({"action": "cancel"})),
+        "item/tool/requestUserInput" => {
+            let Some(cx) = cx.filter(SessionContext::supports_form_elicitation) else {
+                return unsupported_request(req_id, method);
+            };
+            let Some(input) = protocol::UserInput::parse(params) else {
+                return unsupported_request(req_id, method);
+            };
+            input.answers(cx.create_elicitation(input.request()).await.ok())
+        }
         "item/commandExecution/requestApproval" => {
             let item_id = params
                 .get("itemId")
@@ -993,27 +1054,17 @@ async fn handle_server_request(
                 }),
             }
         }
-        other => {
-            warn!(method = other, "unsupported codex server request");
-            let err_reply = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32601,
-                    "message": format!("method not supported by acp-codex: {other}")
-                }
-            });
-            let _ = process.send_json(&err_reply);
-            return;
-        }
+        other => return unsupported_request(req_id, other),
     };
+    json!({"jsonrpc":"2.0", "id":req_id, "result":result})
+}
 
-    let reply = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": result,
-    });
-    let _ = process.send_json(&reply);
+fn unsupported_request(req_id: Value, method: &str) -> Value {
+    warn!(method, "unsupported codex server request");
+    json!({
+        "jsonrpc": "2.0", "id": req_id,
+        "error": {"code": -32601, "message": format!("method not supported by acp-codex: {method}")}
+    })
 }
 
 async fn ask_client_permission(

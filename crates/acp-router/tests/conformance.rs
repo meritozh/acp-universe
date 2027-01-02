@@ -786,6 +786,155 @@ fn codex_plan_agent(bin: &std::path::Path) -> CodexAgent {
 }
 
 #[tokio::test]
+async fn codex_user_input_rejects_secrets_and_preserves_question_ids() {
+    use serde_json::json;
+    let bin = codex_request_fixture(
+        "mock-codex-questions",
+        r#"
+qs = [dict(id="pick",header="Color",question="Which?",options=[dict(label="Red",description="Warm")]),
+      dict(id="idea",header="Plan",question="How?",isOther=True,options=[dict(label="A",description="First")]),
+      dict(id="note",header="Note",question="Notes?")]
+def ask(i, **changes):
+    params = dict(threadId=tid, turnId=turn, itemId="ask", questions=qs, isBlocking=True)
+    send(id=i, method="item/tool/requestUserInput", params=dict(params, **changes))
+    return receive(i)
+
+assert ask(1, questions=qs+[dict(qs[0],isSecret=True)])["error"]["code"] == -32601
+assert ask(2, questions=[])["error"]["code"] == -32601
+assert ask(3, threadId="missing")["error"]["code"] == -32601
+if req["params"]["input"][0]["text"] == "forms":
+    assert ask(4)["result"] == {"answers":{"pick":{"answers":["Red"]},"idea":{"answers":["A","B"]},"note":{"answers":[]}}}
+    for i in (5,6,7):
+        assert ask(i)["result"] == {"answers":{}}
+else:
+    assert ask(4)["error"]["code"] == -32601
+"#,
+    );
+    let probe = FormProbe::new([
+        json!({"action":"accept","content":{"q0":"Red","q1":"A","q1_other":"B"}}),
+        json!({"action":"decline"}),
+        json!({"action":"cancel"}),
+        json!({"action":"_unknown"}),
+    ]);
+    for (prompt, options) in [
+        ("default", ClientOptions::new()),
+        (
+            "forms",
+            ClientOptions::new().with_elicitation_handler(probe.clone()),
+        ),
+    ] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            one_shot_prompt(codex_plan_agent(&bin), "/tmp", prompt, options),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
+    }
+    let forms = probe.requests.lock().unwrap();
+    assert_eq!(forms.len(), 4);
+    let form = &forms[0];
+    assert_eq!(form["message"], "Codex asks 3 questions");
+    assert_eq!(form["sessionId"], "thread");
+    assert!(form.get("toolCallId").is_none());
+    assert_eq!(
+        form["_meta"],
+        json!({"acpUniverse":{"source":"codex_request_user_input","itemId":"ask"}})
+    );
+    let schema = &form["requestedSchema"];
+    assert_eq!(schema["required"], json!(["q0"]));
+    assert_eq!(
+        schema["properties"]["q0"],
+        json!({"type":"string","title":"Color","description":"Which?","oneOf":[{"const":"Red","title":"Red","description":"Warm"}]})
+    );
+    assert_eq!(schema["properties"]["q1_other"]["title"], "Other");
+    assert_eq!(schema["properties"]["q2"]["type"], "string");
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn codex_resolved_withdraws_the_form_without_replying_to_codex() {
+    #[derive(Default)]
+    struct Withdraw {
+        opened: Notify,
+        dismissed: Notify,
+    }
+
+    struct Dismiss<'a>(&'a Notify);
+    impl Drop for Dismiss<'_> {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl acp_router::ElicitationHandler for Withdraw {
+        async fn respond(
+            &self,
+            req: &v2::CreateElicitationRequest,
+        ) -> v2::CreateElicitationResponse {
+            match req.message.as_str() {
+                "pending" => {
+                    let _dismiss = Dismiss(&self.dismissed);
+                    self.opened.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                "opened" => self.opened.notified().await,
+                "dismissed" => self.dismissed.notified().await,
+                _ => unreachable!(),
+            }
+            v2::CreateElicitationResponse::new(v2::ElicitationAction::Decline)
+        }
+    }
+
+    let bin = codex_request_fixture(
+        "mock-codex-withdraw",
+        r#"
+def ask(id):
+    send(id=id, method="item/tool/requestUserInput",params=dict(
+         threadId=tid,turnId=turn,itemId=id,isBlocking=True,questions=[dict(header="Q",question=id,id=id)]))
+ask("pending")
+ask("opened")
+assert receive("opened")["result"] == {"answers":{}}
+send(method="serverRequest/resolved",params=dict(threadId=tid,requestId="pending"))
+ask("dismissed")
+# A reply to the withdrawn request would appear before this barrier.
+assert receive("dismissed")["result"] == {"answers":{}}
+"#,
+    );
+    let sink = Arc::new(MemoryTrafficSink::new());
+    let agent = RecordingAgent::new(codex_plan_agent(&bin), sink.clone());
+    let options = ClientOptions::new().with_elicitation_handler(Arc::new(Withdraw::default()));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        one_shot_prompt(agent, "/tmp", "questions", options),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
+    let frames = sink.snapshot();
+    let request = frames
+        .iter()
+        .find(|r| {
+            r.message["method"] == "elicitation/create"
+                && r.message["params"]["message"] == "pending"
+        })
+        .unwrap();
+    let cancelled: Vec<_> = frames
+        .iter()
+        .filter(|r| r.message["method"] == "$/cancel_request")
+        .collect();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(
+        cancelled[0].message["params"]["requestId"],
+        request.message["id"]
+    );
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn codex_mcp_forms_are_turn_scoped_and_keep_approvals_separate() {
     use serde_json::json;
     let bin = codex_request_fixture(
