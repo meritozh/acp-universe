@@ -745,6 +745,107 @@ for line in sys.stdin:
     let _ = std::fs::remove_dir_all(bin.parent().unwrap());
 }
 
+// Drive one mock turn and let the fixture exercise Codex server requests.
+fn codex_request_fixture(name: &str, requests: &str) -> PathBuf {
+    let setup = r#"#!/usr/bin/env python3
+import sys, json
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+def receive(id):
+    reply = json.loads(sys.stdin.readline())
+    assert reply["id"] == id, reply
+    return reply
+
+tid, turn = "thread", "turn"
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req["method"]
+    if method == "initialize":
+        send(id=req["id"], result={})
+    elif method == "model/list":
+        send(id=req["id"], result=dict(data=[]))
+    elif method == "thread/start":
+        send(id=req["id"], result=dict(thread=dict(id=tid),approvalPolicy="on-request",approvalsReviewer="user",sandbox=dict(type="readOnly")))
+    elif method == "turn/start":
+        send(id=req["id"], result={"turn":{"id":turn}})
+        break
+"#;
+    let finish = r#"
+send(method="turn/completed", params={"threadId":tid,"turn":{"id":turn,"status":"completed"}})
+for line in sys.stdin: pass
+"#;
+    write_executable_script(name, &[setup, requests, finish].concat())
+}
+
+fn codex_plan_agent(bin: &std::path::Path) -> CodexAgent {
+    CodexAgent::from_harness_config(
+        HarnessConfig::new()
+            .with_binary(bin)
+            .with_permission_mode(acp_core::PermissionMode::Plan),
+    )
+}
+
+#[tokio::test]
+async fn codex_mcp_forms_are_turn_scoped_and_keep_approvals_separate() {
+    use serde_json::json;
+    let bin = codex_request_fixture(
+        "mock-codex-mcp-form",
+        r#"
+schema = {"$schema":"example","type":"object","properties":{"color":{"type":"string","enum":["r"],"enumNames":["Red"]}}}
+params = dict(mode="form",threadId=tid,turnId=turn,serverName="paint",message="Color?",requestedSchema=schema)
+def elicit(i, expected, **changes):
+    send(id=i, method="mcpServer/elicitation/request", params=dict(params,**changes))
+    reply = receive(i)
+    assert reply["result"] == expected, reply
+
+elicit(1,dict(action="accept",content={}),requestedSchema=dict(type="object",properties={}),
+       _meta=dict(codex_approval_kind="mcp_tool_call",tool_name="draw"))
+elicit(2,dict(action="accept",content={"color":"r"}))
+elicit(3,dict(action="decline"))
+elicit(4,dict(action="cancel"))
+elicit(5,dict(action="accept",content={}))
+for i, change in enumerate([dict(turnId="stale"),dict(threadId="foreign"),dict(mode="url"),dict(mode="openai/form"),
+                            dict(mode="openaiForm"),dict(requestedSchema={"type":"array","properties":{}})],6):
+    elicit(i,dict(action="cancel"),**change)
+"#,
+    );
+    let probe = FormProbe::new([
+        json!({"action":"accept","content":{"color":"r"}}),
+        json!({"action":"decline"}),
+        json!({"action":"cancel"}),
+        json!({"action":"accept"}),
+    ]);
+    let policy = Arc::new(PermissionProbe::default());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        one_shot_prompt(
+            codex_plan_agent(&bin),
+            "/tmp",
+            "draw",
+            ClientOptions::new()
+                .with_elicitation_handler(probe.clone())
+                .with_permission_policy(policy.clone()),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.stop_reason, Some(v2::StopReason::EndTurn));
+    assert_eq!(policy.0.lock().unwrap().len(), 1);
+    let forms = probe.requests.lock().unwrap();
+    assert_eq!(forms.len(), 4);
+    assert_eq!(forms[0]["sessionId"], "thread");
+    assert_eq!(
+        forms[0]["_meta"],
+        json!({"acpUniverse":{"mcpServer":{"name":"paint","source":"codex_mcp_elicitation"}}})
+    );
+    assert_eq!(
+        forms[0]["requestedSchema"]["properties"]["color"]["oneOf"],
+        json!([{"const":"r","title":"Red"}])
+    );
+    std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn codex_mcp_approval_is_turn_scoped_and_once_only() {
     let bin = write_executable_script(

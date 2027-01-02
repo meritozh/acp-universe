@@ -792,27 +792,14 @@ async fn handle_server_notification(
     }
 }
 
-// Only Codex's empty MCP tool approval form can be answered with a permission
-// decision. Ordinary MCP elicitations require input that ACP cannot supply.
-async fn mcp_approval(
+async fn mcp_elicitation(
     id: &Value,
     params: &Value,
     active_turns: &Mutex<HashMap<String, ActiveTurn>>,
     sessions: &Mutex<HashMap<String, CodexSessionState>>,
 ) -> Option<Value> {
-    let schema = &params["requestedSchema"];
-    if params["mode"] != "form"
-        || schema["type"] != "object"
-        || !schema["properties"].as_object()?.is_empty()
-        || params["_meta"]["codex_approval_kind"] != "mcp_tool_call"
-    {
-        return None;
-    }
     let thread = params["threadId"].as_str()?;
-    let server = params["serverName"].as_str()?;
-    let tool = params["_meta"]["tool_name"].as_str()?;
-    let message = params["message"].as_str()?;
-    if !sessions.lock().await.contains_key(thread) {
+    if params["mode"] != "form" || !sessions.lock().await.contains_key(thread) {
         return None;
     }
     let cx = {
@@ -823,7 +810,48 @@ async fn mcp_approval(
         }
         active.cx.clone()
     };
+    let schema = &params["requestedSchema"];
+    // An approval must never fall through to a generic form, even on cancellation.
+    if params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+        && schema["type"] == "object"
+        && schema["properties"].as_object()?.is_empty()
+    {
+        return mcp_approval(id, params, &cx).await;
+    }
+    mcp_form(params, &cx).await
+}
 
+async fn mcp_form(params: &Value, cx: &SessionContext) -> Option<Value> {
+    if !cx.supports_form_elicitation() {
+        return None;
+    }
+    let server = params["serverName"].as_str()?;
+    let schema = protocol::mcp_form_schema(params["requestedSchema"].clone())?;
+    let scope = v2::ElicitationSessionScope::new(params["threadId"].as_str()?);
+    let request = v2::CreateElicitationRequest::new(
+        v2::ElicitationFormMode::new(scope, schema),
+        params["message"].as_str()?,
+    )
+    .meta(Meta::from_iter([(
+        "acpUniverse".into(),
+        json!({
+            "mcpServer":{"name":server,"source":"codex_mcp_elicitation"}
+        }),
+    )]));
+    match cx.create_elicitation(request).await.ok()?.action {
+        v2::ElicitationAction::Accept(answer) => {
+            Some(json!({"action":"accept","content":answer.content.unwrap_or_default()}))
+        }
+        v2::ElicitationAction::Decline => Some(json!({"action":"decline"})),
+        _ => None,
+    }
+}
+
+async fn mcp_approval(id: &Value, params: &Value, cx: &SessionContext) -> Option<Value> {
+    let thread = params["threadId"].as_str()?;
+    let server = params["serverName"].as_str()?;
+    let tool = params["_meta"]["tool_name"].as_str()?;
+    let message = params["message"].as_str()?;
     let meta = Meta::from_iter([(
         "acpUniverse".to_owned(),
         json!({
@@ -874,7 +902,7 @@ async fn handle_server_request(
     let cx = resolve_session_cx(thread_id, active_turns, sessions).await;
 
     let result = match method {
-        "mcpServer/elicitation/request" => mcp_approval(&req_id, params, active_turns, sessions)
+        "mcpServer/elicitation/request" => mcp_elicitation(&req_id, params, active_turns, sessions)
             .await
             .unwrap_or_else(|| json!({"action": "cancel"})),
         "item/commandExecution/requestApproval" => {

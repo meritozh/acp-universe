@@ -435,10 +435,54 @@ pub(crate) fn token_usage(usage: &Value) -> Option<v2::UsageUpdate> {
     Some(update)
 }
 
+/// MCP legacy titled enums use parallel lists. Preserve each value/title
+/// pair in ACP without silently truncating inconsistent lists.
+pub(crate) fn mcp_form_schema(mut value: Value) -> Option<v2::ElicitationSchema> {
+    let schema = value.as_object_mut()?;
+    schema.remove("$schema");
+    for property in schema.get_mut("properties")?.as_object_mut()?.values_mut() {
+        let fields = property.as_object_mut()?;
+        let Some(names) = fields.remove("enumNames").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let names = names.as_array()?;
+        let values = fields.remove("enum")?;
+        let values = values.as_array()?;
+        if values.len() != names.len() || fields.contains_key("oneOf") {
+            return None;
+        }
+        let options = values
+            .iter()
+            .zip(names)
+            .map(|(value, name)| Some(json!({"const":value.as_str()?,"title":name.as_str()?})))
+            .collect::<Option<Vec<_>>>()?;
+        fields.insert("oneOf".into(), Value::Array(options));
+    }
+    serde_json::from_value(value).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use acp_core::schema::TextContent;
+
+    #[test]
+    fn normalize_mcp_titled_enums_and_drop_schema_uri() {
+        let mut schema = json!({"$schema":"https://example.invalid/schema","type":"object",
+            "properties":{"color":{"type":"string","enum":["r","b"],"enumNames":["Red","Blue"]},
+                          "size":{"type":"string","enum":["S","M"]}},"required":["color"]});
+        let acp = json!(mcp_form_schema(schema.clone()).unwrap());
+        assert!(acp.get("$schema").is_none());
+        assert_eq!(
+            acp["properties"]["color"],
+            json!({"type":"string","oneOf":[{"const":"r","title":"Red"},{"const":"b","title":"Blue"}]})
+        );
+        assert_eq!(acp["properties"]["size"], schema["properties"]["size"]);
+        assert_eq!(acp["required"], schema["required"]);
+        schema["properties"]["color"]["enumNames"] = json!(["Red"]);
+        assert!(mcp_form_schema(schema).is_none());
+        assert!(mcp_form_schema(json!({"type":"array","properties":{}})).is_none());
+    }
 
     #[test]
     fn effort_choices_intersect_in_static_order_and_preserve_an_old_value() {
