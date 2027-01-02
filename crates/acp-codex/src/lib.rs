@@ -867,12 +867,16 @@ async fn mcp_elicitation(
         active.cx.clone()
     };
     let schema = &params["requestedSchema"];
-    // An approval must never fall through to a generic form, even on cancellation.
-    if params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
-        && schema["type"] == "object"
-        && schema["properties"].as_object()?.is_empty()
-    {
-        return mcp_approval(id, params, &cx).await;
+    // An approval must never fall through to a generic form, even with non-empty properties.
+    if params["_meta"]["codex_approval_kind"] == "mcp_tool_call" {
+        if schema["type"] == "object"
+            && schema["properties"]
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            return mcp_approval(id, params, &cx).await;
+        }
+        return None;
     }
     mcp_form(params, &cx).await
 }

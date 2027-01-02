@@ -1054,7 +1054,8 @@ elicit(3,dict(action="decline"))
 elicit(4,dict(action="cancel"))
 elicit(5,dict(action="accept",content={}))
 for i, change in enumerate([dict(turnId="stale"),dict(threadId="foreign"),dict(mode="url"),dict(mode="openai/form"),
-                            dict(mode="openaiForm"),dict(requestedSchema={"type":"array","properties":{}})],6):
+                            dict(mode="openaiForm"),dict(requestedSchema={"type":"array","properties":{}}),
+                            dict(_meta=dict(codex_approval_kind="mcp_tool_call",tool_name="draw"))],6):
     elicit(i,dict(action="cancel"),**change)
 "#,
     );
