@@ -2246,6 +2246,59 @@ async fn prompt_insertion_is_idempotent_and_close_is_a_wire_boundary() {
 }
 
 #[tokio::test]
+async fn cancelling_a_turn_cancels_the_pending_wire_permission() {
+    struct Pending(Notify);
+
+    #[async_trait]
+    impl acp_core::PermissionPolicy for Pending {
+        async fn decide(&self, _: &v2::RequestPermissionRequest) -> v2::RequestPermissionResponse {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let policy = Arc::new(Pending(Notify::new()));
+        let sink = Arc::new(MemoryTrafficSink::new());
+        let agent = RecordingAgent::new(BackendAgent::new(MockBackend::new()), sink.clone());
+        let (client, mut events) = UniverseClient::connect(
+            agent,
+            ClientOptions::new().with_permission_policy(policy.clone()),
+        )
+        .await
+        .unwrap();
+        let sid = client.new_session("/tmp", vec![]).await.unwrap();
+        client
+            .send_prompt_text(sid.clone(), "permission")
+            .await
+            .unwrap();
+        policy.0.notified().await;
+        client.cancel_session(sid.clone()).await.unwrap();
+        assert_eq!(
+            terminal_stop(&mut events, &sid).await,
+            Some(v2::StopReason::Cancelled)
+        );
+        let frames = sink.snapshot();
+        let request = frames
+            .iter()
+            .find(|r| r.message["method"] == "session/request_permission")
+            .unwrap();
+        let cancelled: Vec<_> = frames
+            .iter()
+            .filter(|r| r.message["method"] == "$/cancel_request")
+            .collect();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            cancelled[0].message["params"]["requestId"],
+            request.message["id"]
+        );
+        client.close().await.unwrap();
+    })
+    .await
+    .expect("pending permission stalled cancellation");
+}
+
+#[tokio::test]
 async fn cancelling_a_permission_does_not_wait_for_or_apply_a_late_approval() {
     struct Deferred(Notify);
 

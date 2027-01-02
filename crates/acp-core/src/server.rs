@@ -52,6 +52,24 @@ pub struct SessionContext {
     thought_msg_id: v2::MessageId,
 }
 
+/// A harness may withdraw a single question without ending the turn.
+/// Cancel its wire request and release the foreground gate even on task abort.
+struct PendingInteraction<'a> {
+    context: &'a SessionContext,
+    sid: &'a str,
+    cancellation: acp::RequestCancellationHandle,
+    ended: Option<watch::Receiver<()>>,
+}
+
+impl Drop for PendingInteraction<'_> {
+    fn drop(&mut self) {
+        if let Some(ended) = self.ended.take() {
+            let _ = self.cancellation.cancel();
+            let _ = self.context.finish_interaction(self.sid, ended);
+        }
+    }
+}
+
 impl SessionContext {
     pub(crate) fn new(
         connection: ConnectionTo<Client>,
@@ -194,7 +212,7 @@ impl SessionContext {
         request: R,
     ) -> acp::Result<R::Response> {
         let sid = Self::sid_str(sid);
-        let (pending, mut ended) = {
+        let (pending, ended) = {
             let attachment = self.live()?;
             let turn = attachment
                 .permissions
@@ -209,11 +227,24 @@ impl SessionContext {
             )?;
             (self.connection.send_request(request), turn.subscribe())
         };
-        let response = tokio::select! {
-            _ = ended.changed() => return Err(acp::Error::request_cancelled()),
-            result = pending.block_task() => result,
+        let mut guard = PendingInteraction {
+            context: self,
+            sid: &sid,
+            // The handle retains raw_id() and shares the SDK drop guard. A raw
+            // send_cancel_request here would cancel a dropped block_task twice.
+            cancellation: pending.cancellation_handle(),
+            ended: Some(ended),
         };
+        let response = tokio::select! {
+            biased;
+            result = pending.block_task() => result,
+            _ = guard.ended.as_mut().unwrap().changed() => return Err(acp::Error::request_cancelled()),
+        };
+        self.finish_interaction(&sid, guard.ended.take().unwrap())?;
+        response
+    }
 
+    fn finish_interaction(&self, sid: &str, ended: watch::Receiver<()>) -> acp::Result<()> {
         let attachment = self.live()?;
         // Both futures may have become ready before this task was polled.
         ended
@@ -224,14 +255,15 @@ impl SessionContext {
             .as_ref()
             .is_some_and(|turn| turn.receiver_count() == 1)
         {
-            let bg = self.tracker.background_items(&sid);
+            let bg = self.tracker.background_items(sid);
             self.emit_state(
-                &sid,
+                sid,
                 v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(bg)),
             )?;
         }
+        // Release the subscription before another waiter can count it.
         drop(ended);
-        response
+        Ok(())
     }
 
     /// Current independent background work, including while a backend is detaching.
