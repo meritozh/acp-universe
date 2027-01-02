@@ -182,7 +182,7 @@ struct AppServerHandle {
 }
 
 impl AppServerHandle {
-    async fn start(config: &CodexConfig) -> acp::Result<Arc<Self>> {
+    async fn start(config: &CodexConfig, _form: bool) -> acp::Result<Arc<Self>> {
         let binary = config.base.effective_binary(HarnessKind::Codex);
         let mut args = vec!["app-server".to_owned()];
         if config.use_daemon {
@@ -1073,6 +1073,7 @@ fn validate_thread_permissions(reply: &Value, mode: PermissionMode) -> Result<()
 
 /// Pure Rust [`AgentBackend`] driving `codex app-server`.
 pub struct CodexBackend {
+    client_supports_form: AtomicBool,
     config: CodexConfig,
     server: Mutex<Option<Arc<AppServerHandle>>>,
 }
@@ -1083,6 +1084,7 @@ impl CodexBackend {
         Self {
             config,
             server: Mutex::new(None),
+            client_supports_form: AtomicBool::new(false),
         }
     }
 
@@ -1091,7 +1093,11 @@ impl CodexBackend {
         if let Some(handle) = guard.as_ref() {
             return Ok(Arc::clone(handle));
         }
-        let handle = AppServerHandle::start(&self.config).await?;
+        let handle = AppServerHandle::start(
+            &self.config,
+            self.client_supports_form.load(Ordering::Acquire),
+        )
+        .await?;
         *guard = Some(Arc::clone(&handle));
         Ok(handle)
     }
@@ -1143,7 +1149,14 @@ impl AgentBackend for CodexBackend {
         Some(meta)
     }
 
-    async fn initialize(&self) -> acp::Result<()> {
+    async fn initialize(&self, client: &v2::ClientCapabilities) -> acp::Result<()> {
+        self.client_supports_form.store(
+            client
+                .elicitation
+                .as_ref()
+                .is_some_and(|e| e.supports_form()),
+            Ordering::Release,
+        );
         // Eagerly spawn/validate the dedicated app-server so a missing or
         // immediately-exiting binary fails the ACP handshake.
         self.ensure_server().await.map(|_| ())
@@ -1258,11 +1271,8 @@ impl AgentBackend for CodexBackend {
             if previous.model.is_some() && !previous.models.choices.is_empty() {
                 session.models = previous.models;
             }
-            session.effort = normalize_effort(
-                &session.models,
-                session.model.as_deref(),
-                &previous.effort,
-            );
+            session.effort =
+                normalize_effort(&session.models, session.model.as_deref(), &previous.effort);
         }
         let options = session.config_options();
         sessions.insert(thread_id, session);

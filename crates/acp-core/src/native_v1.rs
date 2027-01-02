@@ -224,7 +224,7 @@ impl V1RemoteBackend {
         self.inner.get().ok_or_else(acp::Error::invalid_request)
     }
 
-    async fn start(&self) -> acp::Result<Upstream> {
+    async fn start(&self, _form: bool) -> acp::Result<Upstream> {
         let config = self.bridge.agent_config();
         let observer = self.bridge.observer.clone();
         let (process, stdin, stdout) = ManagedProcess::spawn(
@@ -490,9 +490,13 @@ impl AgentBackend for V1RemoteBackend {
         Ok(v2::LogoutAuthResponse::new().meta(resp.meta))
     }
 
-    async fn initialize(&self) -> acp::Result<()> {
+    async fn initialize(&self, client: &v2::ClientCapabilities) -> acp::Result<()> {
+        let form = client
+            .elicitation
+            .as_ref()
+            .is_some_and(|e| e.supports_form());
         self.inner
-            .get_or_try_init(|| self.start())
+            .get_or_try_init(|| self.start(form))
             .await
             .map(|_| ())
     }

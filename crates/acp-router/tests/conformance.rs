@@ -40,6 +40,7 @@ async fn terminal_stop(
 }
 
 struct MockBackend {
+    supports_form: std::sync::OnceLock<bool>,
     cancel_notify: Arc<Notify>,
     was_cancelled: Arc<AtomicBool>,
 }
@@ -47,6 +48,7 @@ struct MockBackend {
 impl MockBackend {
     fn new() -> Self {
         Self {
+            supports_form: Default::default(),
             cancel_notify: Arc::new(Notify::new()),
             was_cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -62,8 +64,10 @@ impl AgentBackend for MockBackend {
     async fn new_session(
         &self,
         _req: v2::NewSessionRequest,
-        _cx: SessionContext,
+        cx: SessionContext,
     ) -> acp::Result<v2::NewSessionResponse> {
+        self.supports_form
+            .get_or_init(|| cx.supports_form_elicitation());
         Ok(v2::NewSessionResponse::new(v2::SessionId::new(
             "mock-sess-1",
         )))
@@ -142,6 +146,40 @@ impl AgentBackend for MockBackend {
         )?;
 
         Ok(v2::StopReason::EndTurn)
+    }
+}
+
+#[tokio::test]
+async fn session_context_requires_explicit_form_support() {
+    for (elicitation, expected) in [
+        (None, false),
+        (Some(v2::ElicitationCapabilities::new()), false),
+        (
+            Some(v2::ElicitationCapabilities::new().form(v2::ElicitationFormCapabilities::new())),
+            true,
+        ),
+    ] {
+        let backend = Arc::new(MockBackend::new());
+        acp::Client
+            .v2()
+            .connect_with(
+                BackendAgent::from_arc(backend.clone()),
+                async move |cx: acp::v2::ConnectionTo<acp::Agent>| {
+                    let init = v2::InitializeRequest::new(
+                        acp::schema::ProtocolVersion::V2,
+                        v2::Implementation::new("test", "1"),
+                    )
+                    .capabilities(v2::ClientCapabilities::new().elicitation(elicitation));
+                    let _ = cx.send_initialize(init).block_task().await?;
+                    cx.send_request(v2::NewSessionRequest::new(PathBuf::from("/tmp")))
+                        .block_task()
+                        .await?;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.supports_form.get(), Some(&expected));
     }
 }
 

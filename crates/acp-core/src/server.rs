@@ -1,7 +1,7 @@
 use futures::future::{AbortHandle, Abortable};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -43,6 +43,7 @@ impl Attachment {
 #[derive(Clone)]
 pub struct SessionContext {
     connection: ConnectionTo<Client>,
+    client: Arc<v2::ClientCapabilities>,
     tracker: BackgroundWorkTracker,
     // All contexts for an attachment share this gate. A previous attachment
     // cannot publish updates after close, even if the same id is resumed.
@@ -54,16 +55,29 @@ pub struct SessionContext {
 impl SessionContext {
     pub(crate) fn new(
         connection: ConnectionTo<Client>,
+        client: Arc<v2::ClientCapabilities>,
         tracker: BackgroundWorkTracker,
         turn_seq: u64,
     ) -> Self {
         Self {
             connection,
+            client,
             tracker,
             attachment: Arc::default(),
             agent_msg_id: v2::MessageId::new(format!("agent-msg-{turn_seq}")),
             thought_msg_id: v2::MessageId::new(format!("thought-msg-{turn_seq}")),
         }
+    }
+
+    pub fn client_capabilities(&self) -> &v2::ClientCapabilities {
+        &self.client
+    }
+
+    pub fn supports_form_elicitation(&self) -> bool {
+        self.client
+            .elicitation
+            .as_ref()
+            .is_some_and(|e| e.supports_form())
     }
 
     fn live(&self) -> acp::Result<std::sync::MutexGuard<'_, Attachment>> {
@@ -349,7 +363,7 @@ pub trait AgentBackend: Send + Sync + 'static {
     /// Translating backends use this to eagerly spawn/validate their upstream CLI so
     /// that a missing or immediately-exiting harness fails the handshake instead of
     /// being deferred to the first session request.
-    async fn initialize(&self) -> acp::Result<()> {
+    async fn initialize(&self, _client: &v2::ClientCapabilities) -> acp::Result<()> {
         Ok(())
     }
 
@@ -466,6 +480,7 @@ impl SessionMeta {
 /// independent background-work state snapshots.
 pub struct BackendAgent<B: AgentBackend> {
     backend: Arc<B>,
+    client: Arc<OnceLock<v2::ClientCapabilities>>,
     tracker: BackgroundWorkTracker,
     sessions: Arc<Mutex<HashMap<String, SessionMeta>>>,
     seq: Arc<AtomicU64>,
@@ -475,6 +490,7 @@ impl<B: AgentBackend> Clone for BackendAgent<B> {
     fn clone(&self) -> Self {
         Self {
             backend: Arc::clone(&self.backend),
+            client: self.client.clone(),
             tracker: self.tracker.clone(),
             sessions: Arc::clone(&self.sessions),
             seq: Arc::clone(&self.seq),
@@ -492,6 +508,7 @@ impl<B: AgentBackend> BackendAgent<B> {
     pub fn from_arc(backend: Arc<B>) -> Self {
         Self {
             backend,
+            client: Arc::default(),
             tracker: BackgroundWorkTracker::new(),
             sessions: Arc::default(),
             seq: Arc::new(AtomicU64::new(1)),
@@ -508,7 +525,12 @@ impl<B: AgentBackend> BackendAgent<B> {
     }
 
     fn context(&self, cx: ConnectionTo<Client>) -> SessionContext {
-        SessionContext::new(cx, self.tracker.clone(), self.next_seq())
+        SessionContext::new(
+            cx,
+            Arc::new(self.client.get().cloned().unwrap_or_default()),
+            self.tracker.clone(),
+            self.next_seq(),
+        )
     }
 
     fn attached(
@@ -676,7 +698,10 @@ impl<B: AgentBackend> ConnectTo<Client> for BackendAgent<B> {
                             responder: Responder<v2::InitializeResponse>,
                             _cx: ConnectionTo<Client>| {
                     debug!("ACP v2 initialize request");
-                    if let Err(err) = this_init.backend.initialize().await {
+                    if this_init.client.set(req.capabilities.clone()).is_err() {
+                        return responder.respond_with_error(acp::Error::invalid_request());
+                    }
+                    if let Err(err) = this_init.backend.initialize(&req.capabilities).await {
                         return responder.respond_with_error(err);
                     }
                     let info = this_init.backend.info();
