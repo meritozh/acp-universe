@@ -18,12 +18,12 @@ pub async fn serve_stdio(agent: impl ConnectTo<Client>) -> acp::Result<()> {
     agent.connect_to(Stdio::new()).await
 }
 
-/// Serializes state snapshots with detach and binds permission replies to
+/// Serializes state snapshots with detach and binds blocking replies to
 /// the foreground turn that requested them, including autonomous turns.
 #[derive(Default)]
 struct Attachment {
     closed: bool,
-    // Dropping the sender wakes every pending permission on this turn.
+    // Dropping the sender wakes every blocking request on this turn.
     permissions: Option<watch::Sender<()>>,
 }
 
@@ -184,7 +184,16 @@ impl SessionContext {
         &self,
         request: v2::RequestPermissionRequest,
     ) -> acp::Result<v2::RequestPermissionResponse> {
-        let sid = Self::sid_str(&request.session_id);
+        self.blocking_request(&request.session_id.clone(), request)
+            .await
+    }
+
+    async fn blocking_request<R: acp::JsonRpcRequest>(
+        &self,
+        sid: &v2::SessionId,
+        request: R,
+    ) -> acp::Result<R::Response> {
+        let sid = Self::sid_str(sid);
         let (pending, mut ended) = {
             let attachment = self.live()?;
             let turn = attachment
