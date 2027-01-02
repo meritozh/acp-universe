@@ -36,7 +36,12 @@ const FEATURES: &[&str] = &[
     "token_budget",
 ];
 
-const TOOLS: &[&str] = &["experimental_request_user_input", "update_plan"];
+fn direct_tools(form: bool) -> [(&'static str, bool); 2] {
+    [
+        ("experimental_request_user_input", form),
+        ("update_plan", false),
+    ]
+}
 
 fn mismatch(reason: &str) -> CoreError {
     CoreError::Protocol(format!("Codex tool posture check failed: {reason}"))
@@ -68,6 +73,7 @@ pub(super) async fn configure(
     binary: &Path,
     base: &HarnessConfig,
     args: &mut Vec<String>,
+    form: bool,
 ) -> Result<NamedTempFile, CoreError> {
     let output = acp_core::SpawnOptions::from(base)
         .output(
@@ -91,8 +97,8 @@ pub(super) async fn configure(
     for key in FEATURES {
         args.extend(["--disable".into(), (*key).to_owned()]);
     }
-    for key in TOOLS {
-        args.extend(["-c".into(), format!("tools.{key}.enabled=false")]);
+    for (key, enabled) in direct_tools(form) {
+        args.extend(["-c".into(), format!("tools.{key}.enabled={enabled}")]);
     }
     for setting in [
         "agents.enabled=false",
@@ -115,7 +121,7 @@ fn marker(path: &Path) -> String {
     )
 }
 
-pub(super) fn check_config(reply: &Value, path: &Path) -> Result<(), CoreError> {
+pub(super) fn check_config(reply: &Value, path: &Path, form: bool) -> Result<(), CoreError> {
     let config = &reply["config"];
     if !FEATURES.iter().all(|key| config["features"][*key] == false)
         || config["features"]["unified_exec"] != false
@@ -128,23 +134,24 @@ pub(super) fn check_config(reply: &Value, path: &Path) -> Result<(), CoreError> 
     let Some(layers) = reply["layers"].as_array() else {
         return Err(mismatch("missing direct tool configuration"));
     };
+    let expected = direct_tools(form);
     let mut session_flags = HashSet::new();
     for layer in layers {
         let Some(origin) = layer["name"]["type"].as_str() else {
             return Err(mismatch("missing direct tool configuration"));
         };
-        for key in TOOLS {
-            let value = &layer["config"]["tools"][*key]["enabled"];
+        for (key, enabled) in expected {
+            let value = &layer["config"]["tools"][key]["enabled"];
             if value.is_null() {
                 continue;
             }
-            if origin != "sessionFlags" || value != false {
+            if origin != "sessionFlags" || value != enabled {
                 return Err(mismatch("missing direct tool configuration"));
             }
-            session_flags.insert(*key);
+            session_flags.insert(key);
         }
     }
-    if config["model_catalog_json"] != json!(path) || session_flags.len() != TOOLS.len() {
+    if config["model_catalog_json"] != json!(path) || session_flags.len() != expected.len() {
         return Err(mismatch("missing direct tool configuration"));
     }
     Ok(())
@@ -251,6 +258,27 @@ pub(super) async fn interrupt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_tools_require_the_negotiated_input_flag_and_no_plan() {
+        let path = Path::new("/tmp/catalog");
+        let mut features = json!({"unified_exec":false});
+        for key in FEATURES {
+            features[*key] = json!(false);
+        }
+        for form in [false, true] {
+            let mut reply = json!({
+                "config":{"features":features,"agents":{"enabled":false},"web_search":"disabled","model_catalog_json":path},
+                "layers":[{"name":{"type":"sessionFlags"},"config":{"tools":{
+                    "experimental_request_user_input":{"enabled":form},"update_plan":{"enabled":false}
+                }}}]
+            });
+            check_config(&reply, path, form).unwrap();
+            assert!(check_config(&reply, path, !form).is_err());
+            reply["layers"][0]["config"]["tools"]["update_plan"]["enabled"] = json!(true);
+            assert!(check_config(&reply, path, form).is_err());
+        }
+    }
 
     #[test]
     fn picker_only_exposes_direct_models_and_removes_the_private_marker() {

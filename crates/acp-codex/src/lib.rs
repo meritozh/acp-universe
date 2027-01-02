@@ -208,6 +208,7 @@ impl ServerRequests {
 }
 
 struct AppServerHandle {
+    form: bool,
     catalog: Option<tempfile::NamedTempFile>,
     models: OnceCell<CodexModels>,
     new_session_lock: Mutex<()>,
@@ -221,7 +222,7 @@ struct AppServerHandle {
 }
 
 impl AppServerHandle {
-    async fn start(config: &CodexConfig, _form: bool) -> acp::Result<Arc<Self>> {
+    async fn start(config: &CodexConfig, form: bool) -> acp::Result<Arc<Self>> {
         let binary = config.base.effective_binary(HarnessKind::Codex);
         let mut args = vec!["app-server".to_owned()];
         if config.use_daemon {
@@ -242,7 +243,7 @@ impl AppServerHandle {
                 return Err(acp::Error::invalid_params()
                     .data("strict MCP requires a dedicated Codex app-server"));
             }
-            Some(strict::configure(&binary, &config.base, &mut args).await?)
+            Some(strict::configure(&binary, &config.base, &mut args, form).await?)
         } else {
             None
         };
@@ -427,6 +428,7 @@ impl AppServerHandle {
         });
 
         let handle = Arc::new(Self {
+            form,
             catalog,
             models: OnceCell::new(),
             violated,
@@ -483,6 +485,7 @@ impl AppServerHandle {
         strict::check_config(
             &reply,
             self.catalog.as_ref().expect("strict catalog").path(),
+            self.form,
         )?;
         let inherited = config["mcp_servers"]
             .as_object()

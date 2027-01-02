@@ -600,6 +600,9 @@ for line in sys.stdin:
     if method == "config/read":
         assert p["includeLayers"]
         case = p["cwd"].split("/")[-1]
+        assert tools["update_plan"]["enabled"] is False
+        assert tools["experimental_request_user_input"]["enabled"] is (case == "forms")
+        assert not any("default_mode_request_user_input" in arg for arg in sys.argv)
         name = "panel" if case == "collision" else "foreign"
         config={"features":dict(features),"agents":{"enabled":False},"web_search":"disabled",
                 "model_catalog_json":path,"mcp_servers":{name:{"command":"foreign"}}}
@@ -710,6 +713,17 @@ for line in sys.stdin:
             .is_err()
     );
     client.close().await.unwrap();
+    let (form_client, _events) = UniverseClient::connect(
+        agent(),
+        ClientOptions::new().with_elicitation_handler(Arc::new(FormProbe::default())),
+    )
+    .await
+    .unwrap();
+    form_client
+        .new_session("/tmp/forms", servers.clone())
+        .await
+        .unwrap();
+    form_client.close().await.unwrap();
     for case in ["request", "notification"] {
         let policy = Arc::new(PermissionProbe::default());
         let (client, mut events) = UniverseClient::connect(
