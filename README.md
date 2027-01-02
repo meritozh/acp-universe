@@ -111,6 +111,49 @@ state followed by `idle`. The first idle snapshot belongs to session setup.
   server keeps other threads connected. To keep receiving background work, keep
   the session open and continue reading events.
 
+#### Session models
+
+Codex and Claude advertise a `model` select option when discovery yields a usable
+catalog. Read `config_options` from the session response and pass an advertised
+value ID to `client.set_config_option(session_id, "model", id).await`. Selection
+is per session. Refresh the picker from the returned options or the
+`config_option_update` notification. Codex can adjust `thought_level` to match
+the new model. Claude keeps aliases distinct and waits for `set_model` confirmation.
+An unavailable catalog leaves the selector hidden.
+
+#### Structured questions
+
+Implement `acp_router::ElicitationHandler` with `#[async_trait::async_trait]` and pass
+`ClientOptions::new().with_elicitation_handler(Arc::new(handler))` to
+`UniverseClient::connect` or `one_shot_prompt`. Its async `respond` method takes
+`&acp_core::schema::CreateElicitationRequest` and returns a
+`CreateElicitationResponse` with `Accept` and optional content, `Decline`, or
+`Cancel`. Dismiss pending UI when the response future is dropped. JSONL traces
+include form replies, so keep secrets out of forms.
+
+The SDK derives `elicitation.form` from the handler, overriding any raw
+elicitation capabilities. External stdio clients opt in with
+`"elicitation": {"form": {}}` in their initialize capabilities. An empty
+`"elicitation": {}` leaves forms disabled. Only session-scoped forms are
+supported. A pending form or permission sets the foreground to `requires_action`.
+The last answer restores `running` if the turn is still live. Withdrawing a
+pending request sends `$/cancel_request` with its original request ID.
+
+| Harness request | With form support | Without form support |
+| --- | --- | --- |
+| Codex MCP form | Send `elicitation/create` with MCP server provenance | Cancel |
+| Codex `item/tool/requestUserInput` | Collect non-secret answers by question ID | Return `-32601` |
+| Claude `AskUserQuestion` | Put answers in `updatedInput.answers` by question text | Use the usual permission policy |
+| Native v1 form | Forward for live sessions outside history replay | Omit the capability and cancel unsolicited forms |
+
+Codex empty-schema MCP tool approvals still use once-only permissions. URL
+and OpenAI-specific forms are cancelled. Secret or empty Codex question sets
+return `-32601`. Strict Codex mode ties `experimental_request_user_input` to
+form support, keeps `update_plan` disabled and leaves
+`default_mode_request_user_input` untouched. Unrecognized Claude questions
+follow the permission policy. Declining a recognized Claude form denies the
+tool without interrupting the turn. Cancelling it requests interruption.
+
 ### 7. Embedding in a host with its own permission UI
 
 The SDK and stdio server require ACP v2. The CLI has no `--protocol` switch.
